@@ -1,0 +1,52 @@
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  ZAPRET_BUNDLE_REF: 12ca9245f2bac518ad412268e1387698f12e89d5
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Engine zapret2 (winws2 + WinDivert)
+        shell: bash
+        run: |
+          git init -q zb && cd zb
+          git remote add origin https://github.com/bol-van/zapret-win-bundle.git
+          git fetch -q --depth 1 origin "$ZAPRET_BUNDLE_REF" && git checkout -q FETCH_HEAD
+          cd ..
+          mkdir -p engine
+          W=zb/zapret-winws
+          cp "$W/winws2.exe" "$W/cygwin1.dll" "$W/WinDivert.dll" "$W/WinDivert64.sys" engine/
+          cp -r "$W/lua" "$W/files" "$W/windivert.filter" engine/
+          cp LICENSES.md engine/
+          ls -R engine
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Core tests
+        run: cargo test -p zcore --release
+
+      - name: Build installer
+        run: |
+          npm install
+          npx tauri build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShmelPK-Zapret-setup
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error
