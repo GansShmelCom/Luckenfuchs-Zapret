@@ -7,6 +7,7 @@
 //! ClientHello занимает больше одного пакета. Стратегия, прошедшая такую
 //! проверку, с большей вероятностью сработает и в браузере.
 
+use crate::lists::Group;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -20,8 +21,8 @@ use rustls::pki_types::ServerName;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Target {
     pub id: String,
-    /// Группа для интерфейса и итоговой оценки: youtube / discord / other.
-    pub group: String,
+    /// Группа сервиса: для каждой группы подбирается своя стратегия.
+    pub group: Group,
     pub host: String,
     pub path: String,
     /// Сколько байт ответа нужно получить, чтобы засчитать успех,
@@ -30,32 +31,99 @@ pub struct Target {
     pub min_bytes: usize,
     /// Вес в итоговой оценке.
     pub weight: u32,
+    /// Запрос WebSocket (Upgrade), как у Telegram Web: сервер отвечает 101.
+    #[serde(default)]
+    pub ws: bool,
+    /// Сохранить начало тела ответа (нужно, чтобы узнать видеосервер YouTube).
+    #[serde(default)]
+    pub capture: bool,
+}
+
+impl Target {
+    fn new(id: &str, group: Group, host: &str, path: &str, min_bytes: usize, weight: u32) -> Self {
+        Target { id: id.into(), group, host: host.into(), path: path.into(), min_bytes, weight, ws: false, capture: false }
+    }
 }
 
 pub fn default_targets() -> Vec<Target> {
-    let t = |id: &str, group: &str, host: &str, path: &str, min_bytes: usize, weight: u32| Target {
-        id: id.into(), group: group.into(), host: host.into(), path: path.into(), min_bytes, weight,
-    };
-    vec![
-        t("yt-main", "youtube", "www.youtube.com", "/", 64 * 1024, 3),
-        t("yt-img", "youtube", "i.ytimg.com", "/vi/dQw4w9WgXcQ/hqdefault.jpg", 20 * 1024, 2),
-        t("yt-video", "youtube", "redirector.googlevideo.com", "/report_mapping", 1, 3),
-        t("dc-main", "discord", "discord.com", "/", 32 * 1024, 3),
-        t("dc-gateway", "discord", "gateway.discord.gg", "/", 1, 2),
-        t("dc-cdn", "discord", "cdn.discordapp.com", "/", 1, 1),
-        t("other-rt", "other", "rutracker.org", "/forum/index.php", 32 * 1024, 1),
-    ]
+    use Group::*;
+    let mut v = vec![
+        Target::new("yt-main", Youtube, "www.youtube.com", "/", 64 * 1024, 3),
+        Target::new("yt-img", Youtube, "i.ytimg.com", "/vi/dQw4w9WgXcQ/hqdefault.jpg", 20 * 1024, 2),
+        Target::new("yt-video", Youtube, "redirector.googlevideo.com", "/report_mapping?di=no", 1, 2),
+        Target::new("dc-main", Discord, "discord.com", "/", 48 * 1024, 3),
+        Target::new("dc-gateway", Discord, "gateway.discord.gg", "/", 1, 2),
+        Target::new("dc-cdn", Discord, "cdn.discordapp.com", "/", 1, 1),
+        Target::new("dc-media", Discord, "media.discordapp.net", "/", 1, 1),
+        Target::new("tg-site", Telegram, "telegram.org", "/", 24 * 1024, 2),
+        Target::new("tg-web", Telegram, "web.telegram.org", "/k/", 1, 1),
+        Target::new("tg-ws2", Telegram, "kws2.web.telegram.org", "/apiws", 1, 3),
+        Target::new("tg-ws4", Telegram, "kws4.web.telegram.org", "/apiws", 1, 1),
+        Target::new("other-rt", Other, "rutracker.org", "/forum/index.php", 32 * 1024, 1),
+    ];
+    for t in v.iter_mut() {
+        t.ws = t.host.starts_with("kws");
+        t.capture = t.id == "yt-video";
+    }
+    v
+}
+
+/// Настоящий видеосервер YouTube. Имя узла (sn-xxxx) берётся из ответа
+/// redirector.googlevideo.com/report_mapping — у каждого провайдера свой.
+pub fn youtube_node_target(body: &str) -> Option<Target> {
+    let i = body.find("sn-")?;
+    let name: String = body[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if name.len() < 6 || name.len() > 40 {
+        return None;
+    }
+    let host = format!("rr1---{name}.googlevideo.com");
+    Some(Target::new("yt-node", Group::Youtube, &host, "/generate_204", 1, 3))
+}
+
+/// Тип неудачи: по нему видно, как именно блокирует провайдер.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FailKind {
+    #[default]
+    None,
+    /// Адрес не нашёлся.
+    Dns,
+    /// TCP-соединение не устанавливается: блокировка по IP, обход DPI не поможет.
+    Tcp,
+    /// Соединение сброшено (RST) — типичная блокировка по SNI.
+    Reset,
+    /// ClientHello ушёл, ответа нет — «чёрная дыра» по SNI.
+    TlsTimeout,
+    /// Данные пошли и остановились (обычно после ~16 КБ).
+    Stall,
+    /// Ошибка TLS (подмена сертификата провайдером и т.п.).
+    Tls,
+    Other,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub target: String,
-    pub group: String,
+    pub group: Group,
     pub ok: bool,
     pub ms: u64,
     pub bytes: usize,
     pub status: Option<u16>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub kind: FailKind,
+    /// Начало тела ответа для целей с capture. В отчёт не сохраняется.
+    #[serde(skip)]
+    pub body: Option<String>,
+}
+
+impl ProbeResult {
+    pub fn failed(t: &Target, kind: FailKind, error: &str) -> Self {
+        ProbeResult {
+            target: t.id.clone(), group: t.group, ok: false, ms: 0, bytes: 0, status: None,
+            error: Some(error.into()), kind, body: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,15 +138,15 @@ pub struct Timeouts {
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
-            connect: Duration::from_secs(4),
-            handshake: Duration::from_secs(4),
-            stall: Duration::from_secs(4),
-            total: Duration::from_secs(9),
+            connect: Duration::from_secs(3),
+            handshake: Duration::from_millis(3500),
+            stall: Duration::from_secs(3),
+            total: Duration::from_secs(8),
         }
     }
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
     static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CFG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
@@ -104,60 +172,115 @@ pub async fn probe_ip(target: &Target, ip: IpAddr, to: Timeouts) -> ProbeResult 
 pub(crate) async fn probe_ip_cfg(target: &Target, addr: SocketAddr, to: Timeouts, cfg: Arc<rustls::ClientConfig>) -> ProbeResult {
     let started = Instant::now();
     let mut res = ProbeResult {
-        target: target.id.clone(), group: target.group.clone(),
-        ok: false, ms: 0, bytes: 0, status: None, error: None,
+        target: target.id.clone(), group: target.group,
+        ok: false, ms: 0, bytes: 0, status: None, error: None, kind: FailKind::None, body: None,
     };
-    let outcome = timeout(to.total, run_request(&target.host, &target.path, addr, target.min_bytes, to, cfg, &mut res)).await;
+    let outcome = timeout(to.total, run_request(target, addr, to, cfg, &mut res)).await;
     match outcome {
         Ok(Ok(())) => res.ok = true,
-        Ok(Err(e)) => res.error = Some(e),
-        Err(_) => res.error = Some(format!("общий таймаут, получено {} байт", res.bytes)),
+        Ok(Err((kind, e))) => {
+            res.kind = kind;
+            res.error = Some(e);
+        }
+        Err(_) => {
+            res.kind = if res.bytes > 0 { FailKind::Stall } else { FailKind::TlsTimeout };
+            res.error = Some(format!("общий таймаут, получено {} байт", res.bytes));
+        }
     }
     res.ms = started.elapsed().as_millis() as u64;
     res
 }
 
-async fn run_request(host: &str, path: &str, addr: SocketAddr, min_bytes: usize, to: Timeouts, cfg: Arc<rustls::ClientConfig>, res: &mut ProbeResult) -> Result<(), String> {
+type Fail = (FailKind, String);
+
+fn io_fail(stage: &str, e: &std::io::Error, default: FailKind) -> Fail {
+    use std::io::ErrorKind::*;
+    let kind = match e.kind() {
+        ConnectionReset | ConnectionAborted => FailKind::Reset,
+        UnexpectedEof => FailKind::Reset,
+        _ => default,
+    };
+    (kind, format!("{stage}: {}", io_kind(e)))
+}
+
+fn ws_key() -> String {
+    // Ключ WebSocket — 16 случайных байт в base64. Проверять ответ сервера по
+    // нему не нужно: нам важен только сам ответ 101.
+    let mut b = [0u8; 16];
+    getrandom_fill(&mut b);
+    crate::util::base64(&b)
+}
+
+pub(crate) fn getrandom_fill(buf: &mut [u8]) {
+    use rand::RngCore;
+    rand::rngs::OsRng.fill_bytes(buf);
+}
+
+async fn run_request(t: &Target, addr: SocketAddr, to: Timeouts, cfg: Arc<rustls::ClientConfig>, res: &mut ProbeResult) -> Result<(), Fail> {
+    let (host, path, min_bytes) = (&t.host, &t.path, t.min_bytes);
     let tcp = match timeout(to.connect, TcpStream::connect(addr)).await {
-        Err(_) => return Err("таймаут TCP-соединения".into()),
-        Ok(Err(e)) => return Err(format!("TCP: {}", io_kind(&e))),
+        Err(_) => return Err((FailKind::Tcp, "таймаут TCP-соединения (похоже на блокировку по IP)".into())),
+        Ok(Err(e)) => return Err((FailKind::Tcp, format!("TCP: {}", io_kind(&e)))),
         Ok(Ok(s)) => s,
     };
     let _ = tcp.set_nodelay(true);
-    let name = ServerName::try_from(host.to_string()).map_err(|_| "некорректное имя хоста".to_string())?;
+    let name = ServerName::try_from(host.to_string()).map_err(|_| (FailKind::Other, "некорректное имя хоста".to_string()))?;
     let mut tls = match timeout(to.handshake, TlsConnector::from(cfg).connect(name, tcp)).await {
-        Err(_) => return Err("таймаут TLS (ClientHello не прошёл)".into()),
-        Ok(Err(e)) => return Err(format!("TLS: {}", io_kind(&e))),
+        Err(_) => return Err((FailKind::TlsTimeout, "таймаут TLS (ClientHello не прошёл)".into())),
+        Ok(Err(e)) => return Err(io_fail("TLS", &e, FailKind::Tls)),
         Ok(Ok(s)) => s,
     };
+    let extra = if t.ws {
+        format!("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n", ws_key())
+    } else {
+        "Accept-Encoding: identity\r\nConnection: close\r\n".to_string()
+    };
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36\r\nAccept: */*\r\n{extra}\r\n"
     );
-    tls.write_all(req.as_bytes()).await.map_err(|e| format!("отправка запроса: {}", io_kind(&e)))?;
+    tls.write_all(req.as_bytes()).await.map_err(|e| io_fail("отправка запроса", &e, FailKind::Other))?;
 
     let mut buf = vec![0u8; 16 * 1024];
     let mut head: Vec<u8> = Vec::new();
+    let mut body: Vec<u8> = Vec::new();
+    let finish = |res: &mut ProbeResult, body: &[u8]| {
+        if t.capture && !body.is_empty() {
+            res.body = Some(String::from_utf8_lossy(body).into_owned());
+        }
+    };
     loop {
         let n = match timeout(to.stall, tls.read(&mut buf)).await {
-            Err(_) => return Err(format!("ответ завис после {} байт", res.bytes)),
+            Err(_) => {
+                if res.bytes == 0 {
+                    return Err((FailKind::TlsTimeout, "нет ответа на запрос".into()));
+                }
+                return Err((FailKind::Stall, format!("ответ завис после {} байт", res.bytes)));
+            }
             Ok(Err(e)) => {
                 // Некоторые серверы закрывают TLS без close_notify — это нормальный конец.
                 if e.kind() == std::io::ErrorKind::UnexpectedEof && res.status.is_some() {
+                    finish(res, &body);
                     return Ok(());
                 }
-                return Err(format!("чтение после {} байт: {}", res.bytes, io_kind(&e)));
+                let default = if res.bytes > 0 { FailKind::Stall } else { FailKind::Other };
+                return Err(io_fail(&format!("чтение после {} байт", res.bytes), &e, default));
             }
             Ok(Ok(n)) => n,
         };
         if n == 0 {
-            return if res.status.is_some() { Ok(()) } else { Err("соединение закрыто без ответа".into()) };
+            finish(res, &body);
+            return if res.status.is_some() { Ok(()) } else { Err((FailKind::Reset, "соединение закрыто без ответа".into())) };
         }
         res.bytes += n;
         if res.status.is_none() {
             head.extend_from_slice(&buf[..n.min(64)]);
             res.status = parse_status(&head);
         }
-        if res.status.is_some() && res.bytes >= min_bytes {
+        if t.capture && body.len() < 4096 {
+            body.extend_from_slice(&buf[..n.min(4096 - body.len())]);
+        }
+        if res.status.is_some() && (res.bytes >= min_bytes || (t.ws && res.status == Some(101))) {
+            finish(res, &body);
             return Ok(());
         }
     }
@@ -223,10 +346,20 @@ pub async fn system_resolve(host: &str) -> Vec<IpAddr> {
 pub async fn dns_check(host: &str) -> DnsCheck {
     let (system, secure) = tokio::join!(system_resolve(host), resolve(host));
     let bogus = |i: &IpAddr| match i {
-        IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_unspecified() || v.is_link_local(),
+        IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_unspecified() || v.is_link_local()
+            || v.octets()[0] == 100 && (64..128).contains(&v.octets()[1]),
         IpAddr::V6(v) => v.is_loopback() || v.is_unspecified(),
     };
-    let suspicious = !secure.is_empty() && (system.is_empty() || system.iter().any(bogus));
+    let mut suspicious = !secure.is_empty() && (system.is_empty() || system.iter().any(bogus));
+    // Провайдер может отдавать адрес своей заглушки, который выглядит обычным.
+    // Если адреса не совпадают, а до системного не достучаться, — это подмена.
+    if !suspicious && !secure.is_empty() && !system.iter().any(|i| secure.contains(i)) {
+        let reach = |ip: IpAddr| async move {
+            matches!(timeout(Duration::from_secs(3), TcpStream::connect(SocketAddr::new(ip, 443))).await, Ok(Ok(_)))
+        };
+        let (sys_ok, sec_ok) = tokio::join!(reach(system[0]), reach(secure[0]));
+        suspicious = !sys_ok && sec_ok;
+    }
     DnsCheck { host: host.into(), system, secure, suspicious }
 }
 
@@ -299,7 +432,7 @@ mod tests {
     }
 
     fn t(min: usize) -> Target {
-        Target { id: "t".into(), group: "g".into(), host: "test.local".into(), path: "/".into(), min_bytes: min, weight: 1 }
+        Target::new("t", Group::Other, "test.local", "/", min, 1)
     }
 
     #[tokio::test]
@@ -330,9 +463,14 @@ mod tests {
     #[test]
     fn targets_ok() {
         let t = default_targets();
-        assert!(t.iter().any(|x| x.group == "youtube"));
-        assert!(t.iter().all(|x| crate::lists::YOUTUBE.iter().chain(crate::lists::DISCORD).chain(crate::lists::OTHER)
-            .any(|d| x.host == *d || x.host.ends_with(&format!(".{d}")))), "каждая цель должна попадать в список обхода");
+        for g in Group::ALL {
+            assert!(t.iter().any(|x| x.group == g), "нет целей для {g:?}");
+        }
+        assert!(t.iter().all(|x| crate::lists::group_contains(x.group, &x.host)), "каждая цель должна попадать в список своей группы");
+        let node = youtube_node_target("62.0.0.0/16 => sn-4g5e6nze (moscow)\n").unwrap();
+        assert_eq!(node.host, "rr1---sn-4g5e6nze.googlevideo.com");
+        assert!(crate::lists::group_contains(Group::Youtube, &node.host));
+        assert!(youtube_node_target("nothing").is_none());
     }
 }
 

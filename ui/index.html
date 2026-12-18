@@ -10,7 +10,7 @@
 <header class="top">
   <div class="brand">
     <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 1.5l13 7.5v15l-13 7.5-13-7.5V9z" fill="#ffc400"/><path d="M16 4.5l10.4 6v12L16 28.5 5.6 22.5v-12z" fill="#141418"/><rect x="10" y="10.5" width="12" height="2.6" rx="1.3" fill="#ffc400"/><rect x="10" y="14.7" width="12" height="2.6" rx="1.3" fill="#ffc400"/><rect x="10" y="18.9" width="12" height="2.6" rx="1.3" fill="#ffc400"/></svg>
-    <div><b>ShmelPK Zapret</b><span>обход блокировок YouTube и Discord</span></div>
+    <div><b>ShmelPK Zapret</b><span>YouTube, Discord и Telegram без блокировок</span></div>
   </div>
   <nav class="tabs" role="tablist">
     <button role="tab" data-tab="home" aria-selected="true">Главная</button>
@@ -24,6 +24,10 @@
   <p id="alert-text"></p>
   <div class="alert-actions"><button id="alert-foreign" class="btn small" hidden>Остановить чужие</button><button id="alert-close" class="btn small ghost">Закрыть</button></div>
 </div>
+<div id="info" class="alert info" role="status" hidden>
+  <p id="info-text"></p>
+  <div class="alert-actions"><button id="info-close" class="btn small ghost">Закрыть</button></div>
+</div>
 
 <main>
 <!-- Главная -->
@@ -34,42 +38,58 @@
     </div>
     <div class="hero-text">
       <p class="status" id="status">Обход выключен</p>
-      <p class="muted" id="strategy-line">Стратегия ещё не выбрана</p>
+      <p class="muted" id="status-line">Стратегии ещё не подобраны — нажмите «Подобрать автоматически»</p>
       <div class="row">
         <button id="detect" class="btn">Подобрать автоматически</button>
         <button id="cancel" class="btn ghost" hidden>Отменить</button>
       </div>
-      <p class="hint">Подбор проверяет YouTube, Discord и заблокированные сайты с каждой стратегией по очереди и оставляет ту, что открывает всё. Занимает 1–3 минуты. Обход на это время выключается.</p>
+      <p class="hint">Программа сама выясняет, как блокирует ваш провайдер, и собирает стратегию отдельно для YouTube, Discord, Telegram и сайтов. Первый подбор — до 10 минут, обход на это время выключается.</p>
     </div>
   </div>
 
-  <div id="dns-warning" class="card warn" hidden>
-    <h3>DNS провайдера подменяет адреса</h3>
-    <p>Ваш провайдер выдаёт неверный адрес для <b id="dns-host"></b>. Обход DPI тут не поможет: браузер просто не найдёт сервер. Включите защищённый DNS:</p>
-    <ul>
-      <li>Chrome / Edge / Яндекс: Настройки → Конфиденциальность и безопасность → «Использовать безопасный DNS» → Cloudflare (1.1.1.1).</li>
-      <li>Firefox: Настройки → Приватность → «DNS через HTTPS» → Максимальная защита.</li>
-      <li>Windows 11: Параметры → Сеть и Интернет → ваше подключение → DNS → 1.1.1.1, шифрование «Только зашифрованный».</li>
-    </ul>
+  <div id="dns-card" class="card warn" hidden>
+    <h3>Провайдер подменяет DNS</h3>
+    <p>Для <b id="dns-host"></b> DNS провайдера выдаёт неверный адрес. Браузер не найдёт сайт, даже если обход работает. Программа может переключить Windows на DNS Cloudflare 1.1.1.1 (в Windows 11 — с шифрованием). Вернуть как было можно в любой момент в «Настройках».</p>
+    <div class="row"><button id="dns-on" class="btn">Включить защищённый DNS</button></div>
   </div>
 
   <div id="progress-card" class="card" hidden>
-    <div class="progress-head"><h3 id="progress-title">Подбор стратегии</h3><span id="progress-count" class="muted"></span></div>
+    <div class="progress-head"><h3 id="progress-title">Подбор стратегий</h3><span id="progress-count" class="muted"></span></div>
     <div class="bar"><div id="bar-fill"></div></div>
     <table class="results">
-      <thead><tr><th>Стратегия</th><th>YouTube</th><th>Discord</th><th>Сайты</th><th>Время</th></tr></thead>
-      <tbody id="results"></tbody>
+      <thead><tr><th>Сервис</th><th>Этап</th><th>Сейчас проверяется</th><th>Лучшее</th></tr></thead>
+      <tbody id="live"></tbody>
     </table>
   </div>
+
+  <div class="groups" id="groups"></div>
+
+  <div class="card tg">
+    <div class="progress-head">
+      <h3>Telegram Desktop</h3>
+      <label class="switch"><input type="checkbox" id="tg-switch"> <span id="tg-state">Прокси выключен</span></label>
+    </div>
+    <p class="muted">Локальный прокси на вашем компьютере: Telegram Desktop подключается к нему, а он передаёт трафик в Telegram по WebSocket, как Telegram Web. Сторонних серверов нет, переписка остаётся зашифрованной.</p>
+    <div class="row">
+      <button id="tg-connect" class="btn">Подключить в Telegram</button>
+      <button id="tg-copy" class="btn ghost small">Скопировать ссылку</button>
+    </div>
+    <p class="hint">Звонки Telegram через прокси не идут — для звонков и для телефона используйте VPN ShmelPK.</p>
+  </div>
+
+  <details id="diag" class="card" hidden>
+    <summary><h3>Что показала диагностика</h3></summary>
+    <div id="diag-body"></div>
+  </details>
 </section>
 
 <!-- Стратегии -->
 <section id="tab-strategies" class="tab" hidden>
   <div class="card">
-    <h3>Выбор вручную</h3>
-    <p class="muted">Обычно хватает автоподбора. Если YouTube или Discord перестали открываться, запустите подбор заново: провайдеры меняют настройки фильтров. Каталог от <span id="catalog-date"></span>.</p>
-    <ul id="strategy-list" class="slist"></ul>
+    <h3>Стратегии по сервисам</h3>
+    <p class="muted">Обычно хватает автоподбора, а если провайдер поменяет блокировку, программа сама подберёт заново. Здесь можно вручную выбрать другую стратегию из проверенных при последнем подборе.</p>
   </div>
+  <div id="strategy-groups"></div>
 </section>
 
 <!-- Настройки -->
@@ -77,16 +97,22 @@
   <form id="settings" class="card">
     <h3>Настройки</h3>
     <label class="check"><input type="checkbox" id="s-autostart"> Запускать вместе с Windows и сразу включать обход</label>
+    <label class="check"><input type="checkbox" id="s-heal"> Самовосстановление: проверять каждые 12 минут и подбирать заново, если что-то перестало открываться</label>
     <label class="check"><input type="checkbox" id="s-quic"> Обход для QUIC (HTTP/3) — ускоряет YouTube в Chrome</label>
     <label class="check"><input type="checkbox" id="s-voice"> Голосовые каналы Discord</label>
     <label for="s-domains" class="field">Свои сайты для обхода, по одному на строку</label>
-    <textarea id="s-domains" rows="6" placeholder="example.com"></textarea>
-    <p class="hint">YouTube, Discord, rutracker, X, Instagram и Facebook уже в списке. Остальной трафик идёт без изменений, банки и госуслуги не затрагиваются.</p>
+    <textarea id="s-domains" rows="5" placeholder="example.com"></textarea>
+    <p class="hint">YouTube, Discord, Telegram, rutracker, X, Instagram и Facebook уже в списке. Остальной трафик идёт без изменений, банки и госуслуги не затрагиваются.</p>
     <div class="row"><button class="btn" type="submit">Сохранить</button><span id="saved" class="muted" role="status"></span></div>
   </form>
   <div class="card">
+    <h3>DNS</h3>
+    <p class="muted" id="dns-state">DNS не менялся программой.</p>
+    <div class="row"><button id="dns-toggle" class="btn ghost small">Включить защищённый DNS</button></div>
+  </div>
+  <div class="card">
     <h3>Не работает?</h3>
-    <p class="muted">Если подбор ничего не нашёл, провайдер блокирует на уровне адресов. В этом случае поможет только VPN — подключите подписку ShmelPK.</p>
+    <p class="muted">Если подбор показывает «блокировка по IP» или ничего не нашёл, провайдер блокирует на уровне адресов. Обход DPI тут бессилен — поможет только VPN. Подключите подписку ShmelPK.</p>
     <p class="muted">Версия <span id="version"></span>. Движок: zapret2 (bol-van), драйвер WinDivert.</p>
   </div>
 </section>
@@ -94,7 +120,7 @@
 <!-- Журнал -->
 <section id="tab-log" class="tab" hidden>
   <div class="card">
-    <div class="progress-head"><h3>Журнал движка</h3><button id="log-copy" class="btn small ghost">Скопировать</button></div>
+    <div class="progress-head"><h3>Журнал</h3><button id="log-copy" class="btn small ghost">Скопировать</button></div>
     <pre id="log" class="log"></pre>
   </div>
 </section>

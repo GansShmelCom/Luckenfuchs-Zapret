@@ -3,15 +3,17 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
-const LOG_LINES: usize = 400;
-/// Сколько ждать после запуска, прежде чем считать движок готовым.
-/// blockcheck2 ждёт меньше, но WinDivert при первом запуске ставит драйвер.
-const WARMUP: Duration = Duration::from_millis(1500);
+const LOG_LINES: usize = 600;
+/// Сколько максимум ждать строки «capture is started» после запуска.
+/// При первом запуске WinDivert ставит драйвер, это бывает небыстро.
+const READY_TIMEOUT: Duration = Duration::from_secs(6);
+const READY_MARK: &str = "capture is started";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -20,11 +22,12 @@ pub struct WinwsEngine {
     exe: PathBuf,
     child: Option<Child>,
     pub log: Arc<Mutex<VecDeque<String>>>,
+    ready: Arc<AtomicBool>,
 }
 
 impl WinwsEngine {
     pub fn new(exe: PathBuf) -> Self {
-        Self { exe, child: None, log: Arc::new(Mutex::new(VecDeque::new())) }
+        Self { exe, child: None, log: Arc::new(Mutex::new(VecDeque::new())), ready: Arc::new(AtomicBool::new(false)) }
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -48,7 +51,7 @@ impl WinwsEngine {
     }
 }
 
-fn push(log: &Arc<Mutex<VecDeque<String>>>, line: String) {
+pub fn push(log: &Arc<Mutex<VecDeque<String>>>, line: String) {
     let mut l = log.lock().unwrap();
     if l.len() >= LOG_LINES {
         l.pop_front();
@@ -72,6 +75,7 @@ impl zcore::autodetect::Engine for WinwsEngine {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
+        self.ready.store(false, Ordering::SeqCst);
         let mut child = cmd.spawn().map_err(|e| format!("не удалось запустить winws2: {e}"))?;
         push(&self.log, format!("> winws2 {}", args.join(" ")));
         for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -80,24 +84,39 @@ impl zcore::autodetect::Engine for WinwsEngine {
             .flatten()
         {
             let log = self.log.clone();
+            let ready = self.ready.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stream).lines();
                 while let Ok(Some(l)) = lines.next_line().await {
+                    if l.contains(READY_MARK) {
+                        ready.store(true, Ordering::SeqCst);
+                    }
                     push(&log, l);
                 }
             });
         }
         self.child = Some(child);
 
-        tokio::time::sleep(WARMUP).await;
-        if let Some(c) = self.child.as_mut() {
-            if let Ok(Some(status)) = c.try_wait() {
-                self.child = None;
-                tokio::time::sleep(Duration::from_millis(100)).await; // дочитать вывод
-                return Err(format!("winws2 сразу завершился ({status}). Последние строки:\n{}", self.tail(8)));
+        // Ждём, пока WinDivert начнёт перехват, или пока процесс не упадёт.
+        let started = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(c) = self.child.as_mut() {
+                if let Ok(Some(status)) = c.try_wait() {
+                    self.child = None;
+                    tokio::time::sleep(Duration::from_millis(100)).await; // дочитать вывод
+                    return Err(format!("winws2 сразу завершился ({status}). Последние строки:\n{}", self.tail(8)));
+                }
+            }
+            if self.ready.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                return Ok(());
+            }
+            if started.elapsed() > READY_TIMEOUT {
+                // Старые сборки могут не писать строку готовности — считаем запущенным.
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     async fn stop(&mut self) {

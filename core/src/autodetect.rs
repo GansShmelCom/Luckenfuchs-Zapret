@@ -1,21 +1,32 @@
-//! Автоподбор стратегии.
+//! Автоподбор стратегий: отдельно для каждой группы сервисов.
 //!
-//! 1. Адреса целей разрешаются через DNS-over-HTTPS (у провайдера DNS может врать).
-//! 2. Проверка без обхода: если всё и так открывается, подбирать нечего.
-//! 3. Стратегии перебираются по порядку каталога. Для каждой запускается
-//!    winws2, все цели проверяются параллельно, winws2 останавливается.
-//! 4. Первая стратегия, открывшая всё, проверяется повторно и выбирается.
-//!    Если такой нет — выбирается лучшая по сумме весов, при равенстве — быстрее.
+//! 1. DNS: адреса целей берутся через DNS-over-HTTPS; системный DNS
+//!    сравнивается с ним, чтобы заметить подмену провайдером.
+//! 2. Диагностика без обхода: по каждой цели видно, как именно она
+//!    блокируется (RST, молчание на ClientHello, зависание после 16 КБ,
+//!    блокировка по IP). Цели, заблокированные по IP, из оценки исключаются:
+//!    обход DPI им не поможет, нужен VPN.
+//! 3. Поиск: группы ищутся одновременно. На каждом шаге запускается один
+//!    winws2, где у каждой ищущей группы свой TLS-профиль со своим кандидатом;
+//!    проверяются цели этих групп. Кандидаты берутся из генератора по этапам
+//!    (разведка → расширение по рабочим fooling → каталог).
+//! 4. Кандидат, открывший всё, проверяется ещё два раза. Если поиск исчерпан
+//!    без полного успеха — до трёх лучших частичных проверяются повторно и
+//!    выбирается самый стабильный.
+//! 5. Есть ограничение по времени; по его истечении выбирается лучшее найденное.
 
 use crate::args::{build_args, BuildOptions, EnginePaths};
 use crate::catalog::{Catalog, Strategy};
-use crate::probe::{dns_check, probe_ip, resolve, DnsCheck, ProbeResult, Target, Timeouts};
+use crate::generator;
+use crate::lists::Group;
+use crate::probe::{dns_check, probe_ip, resolve, youtube_node_target, DnsCheck, FailKind, ProbeResult, Target, Timeouts};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Управление процессом winws2. Реализация в приложении — настоящий процесс,
 /// в тестах — заглушка.
@@ -27,38 +38,103 @@ pub trait Engine {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StrategyOutcome {
-    pub id: String,
-    pub name: String,
+pub struct CandidateOutcome {
+    pub strategy: Strategy,
+    /// Баллы последнего прогона.
     pub score: u32,
+    /// Худший результат среди всех прогонов: мера стабильности.
+    pub min_score: u32,
     pub max_score: u32,
     pub avg_ms: u64,
+    pub runs: u32,
+    pub stage: String,
     pub results: Vec<ProbeResult>,
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "snake_case")]
-pub enum Progress {
-    Dns { checks: Vec<DnsCheck> },
-    Baseline { outcome: StrategyOutcome },
-    Strategy { index: usize, total: usize, outcome: StrategyOutcome },
-    Verifying { id: String },
-    Done { report: Report },
+impl CandidateOutcome {
+    /// Доля успеха в тысячных: оценки с разным max_score сравнимы
+    /// (у YouTube после обнаружения видеосервера целей становится больше).
+    fn pct(&self, worst: bool) -> u32 {
+        let s = if worst { self.min_score } else { self.score };
+        if self.max_score == 0 { 0 } else { s * 1000 / self.max_score }
+    }
+    fn full(&self) -> bool {
+        self.error.is_none() && self.max_score > 0 && self.min_score == self.max_score
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupStatus {
+    /// Ещё ищется.
+    #[default]
+    Searching,
+    /// Без обхода всё открывается.
+    NotNeeded,
+    /// Найдена стратегия, открывающая всё (проверено трижды).
+    Found,
+    /// Лучшее найденное открывает не всё.
+    Partial,
+    /// Ни одна стратегия не помогла.
+    Failed,
+    /// Все цели группы недоступны по IP — нужен VPN.
+    Unreachable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GroupReport {
+    pub group: Option<Group>,
+    pub status: GroupStatus,
+    pub best: Option<Strategy>,
+    pub best_score: u32,
+    pub max_score: u32,
+    /// Цели, недоступные по IP (из оценки исключены).
+    pub unreachable: Vec<String>,
+    /// Что показала диагностика без обхода, по-человечески.
+    pub diagnosis: Vec<String>,
+    pub tried: Vec<CandidateOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Report {
     pub dns: Vec<DnsCheck>,
-    pub baseline: Option<StrategyOutcome>,
-    pub tried: Vec<StrategyOutcome>,
-    /// id выбранной стратегии. None — ничего не помогло (или обход не нужен).
-    pub best: Option<String>,
-    /// Без обхода всё открылось.
-    pub not_needed: bool,
-    pub cancelled: bool,
-    /// Ни одна цель не разрешилась в адрес: нет интернета или DNS.
+    pub dns_spoofed: bool,
+    pub baseline: Vec<ProbeResult>,
+    pub groups: Vec<GroupReport>,
     pub no_network: bool,
+    pub cancelled: bool,
+    pub timed_out: bool,
+    pub seconds: u64,
+    pub runs: u32,
+}
+
+impl Report {
+    pub fn group(&self, g: Group) -> Option<&GroupReport> {
+        self.groups.iter().find(|r| r.group == Some(g))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveGroup {
+    pub group: Group,
+    pub status: GroupStatus,
+    pub stage: String,
+    /// Кандидат, проверенный на этом шаге.
+    pub current: Option<CandidateOutcome>,
+    pub best_name: Option<String>,
+    pub best_score: u32,
+    pub max_score: u32,
+    pub tried: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum Progress {
+    Dns { checks: Vec<DnsCheck>, spoofed: bool },
+    Baseline { results: Vec<ProbeResult>, groups: Vec<GroupReport> },
+    Step { run: u32, elapsed: u64, budget: u64, groups: Vec<LiveGroup> },
+    Done { report: Report },
 }
 
 pub struct Detector<'a> {
@@ -68,132 +144,558 @@ pub struct Detector<'a> {
     pub opts: BuildOptions,
     pub timeouts: Timeouts,
     pub cancel: Arc<AtomicBool>,
+    /// Предел времени на весь подбор.
+    pub budget: Duration,
+    /// Какие группы подбирать.
+    pub groups: Vec<Group>,
+    /// Стратегии остальных групп, которые остаются включёнными во время подбора
+    /// (используется при самовосстановлении одной группы).
+    pub fixed: Vec<(Group, Strategy)>,
 }
 
-impl<'a> Detector<'a> {
-    pub fn max_score(&self) -> u32 {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Seeds,
+    Expand,
+    Extras,
+    Final,
+    Done,
+}
+
+impl Phase {
+    fn title(self) -> &'static str {
+        match self {
+            Phase::Seeds => "разведка",
+            Phase::Expand => "подбор по рабочим приёмам",
+            Phase::Extras => "запасные стратегии",
+            Phase::Final => "проверка стабильности",
+            Phase::Done => "готово",
+        }
+    }
+}
+
+enum Pick {
+    New(Strategy),
+    Verify(usize),
+}
+
+struct Search {
+    group: Group,
+    targets: Vec<Target>,
+    phase: Phase,
+    queue: VecDeque<Strategy>,
+    keys: HashSet<String>,
+    verify: Option<(usize, u32)>,
+    final_list: VecDeque<usize>,
+    report: GroupReport,
+}
+
+impl Search {
+    fn max(&self) -> u32 {
         self.targets.iter().map(|t| t.weight).sum()
     }
 
+    fn next(&mut self, catalog: &Catalog) -> Option<Pick> {
+        if self.phase == Phase::Done {
+            return None;
+        }
+        if let Some((i, _)) = self.verify {
+            return Some(Pick::Verify(i));
+        }
+        loop {
+            if self.phase != Phase::Final {
+                while let Some(s) = self.queue.pop_front() {
+                    if self.keys.insert(s.key()) {
+                        return Some(Pick::New(s));
+                    }
+                }
+            }
+            match self.phase {
+                Phase::Seeds => {
+                    let scores: Vec<(String, u32)> = self.report.tried.iter().map(|o| (o.strategy.id.clone(), o.pct(false))).collect();
+                    self.queue = generator::expand(&generator::rank_foolings(&scores)).into();
+                    self.phase = Phase::Expand;
+                }
+                Phase::Expand => {
+                    let keys: Vec<String> = self.keys.iter().cloned().collect();
+                    self.queue = generator::extras(catalog, &keys).into();
+                    self.phase = Phase::Extras;
+                }
+                Phase::Extras => {
+                    let mut idx: Vec<usize> = (0..self.report.tried.len()).filter(|i| self.report.tried[*i].score > 0).collect();
+                    idx.sort_by(|a, b| {
+                        let (a, b) = (&self.report.tried[*a], &self.report.tried[*b]);
+                        b.pct(false).cmp(&a.pct(false)).then(a.avg_ms.cmp(&b.avg_ms))
+                    });
+                    self.final_list = idx.into_iter().take(3).collect();
+                    self.phase = Phase::Final;
+                }
+                Phase::Final => {
+                    if let Some(i) = self.final_list.pop_front() {
+                        self.verify = Some((i, 2));
+                        return Some(Pick::Verify(i));
+                    }
+                    self.finish();
+                    return None;
+                }
+                Phase::Done => return None,
+            }
+        }
+    }
+
+    fn on_new(&mut self, o: CandidateOutcome) {
+        let full = o.full();
+        self.report.tried.push(o);
+        if full {
+            self.verify = Some((self.report.tried.len() - 1, 2));
+        }
+    }
+
+    fn on_verify(&mut self, i: usize, o: CandidateOutcome) {
+        let t = &mut self.report.tried[i];
+        t.avg_ms = (t.avg_ms * t.runs as u64 + o.avg_ms) / (t.runs as u64 + 1);
+        t.runs += 1;
+        // max_score мог вырасти (добавился видеосервер YouTube): старый минимум
+        // пересчитывается в новую шкалу, затем берётся худший из двух.
+        let scaled = if t.max_score == 0 { 0 } else { t.min_score * o.max_score / t.max_score };
+        t.min_score = scaled.min(o.score);
+        t.max_score = o.max_score;
+        if o.score < t.score || o.error.is_some() {
+            t.results = o.results;
+            t.error = o.error;
+        }
+        t.score = o.score;
+        let full = t.full();
+        let Some((_, rem)) = self.verify.as_mut() else { return };
+        *rem -= 1;
+        if !full && self.phase != Phase::Final {
+            self.verify = None; // не подтвердилась — ищем дальше
+        } else if *rem == 0 {
+            self.verify = None;
+            if full {
+                self.finish();
+            }
+        }
+    }
+
+    /// Выбрать лучший результат и закончить поиск.
+    fn finish(&mut self) {
+        self.phase = Phase::Done;
+        self.verify = None;
+        let best = self
+            .report
+            .tried
+            .iter()
+            .filter(|o| o.error.is_none() && o.score > 0)
+            .max_by(|a, b| {
+                a.pct(true).cmp(&b.pct(true)).then(a.runs.cmp(&b.runs)).then(a.pct(false).cmp(&b.pct(false))).then(b.avg_ms.cmp(&a.avg_ms))
+            })
+            .cloned();
+        match best {
+            Some(b) => {
+                self.report.status = if b.full() { GroupStatus::Found } else { GroupStatus::Partial };
+                self.report.best_score = b.min_score.min(b.score);
+                self.report.max_score = b.max_score;
+                self.report.best = Some(b.strategy);
+            }
+            None => self.report.status = GroupStatus::Failed,
+        }
+    }
+
+    fn live(&self, current: Option<CandidateOutcome>) -> LiveGroup {
+        let best = self.report.tried.iter().filter(|o| o.error.is_none()).max_by(|a, b| a.pct(true).cmp(&b.pct(true)).then(b.avg_ms.cmp(&a.avg_ms)));
+        LiveGroup {
+            group: self.group,
+            status: self.report.status,
+            stage: self.phase.title().into(),
+            current,
+            best_name: best.map(|b| b.strategy.name.clone()),
+            best_score: best.map(|b| b.min_score).unwrap_or(0),
+            max_score: best.map(|b| b.max_score).unwrap_or(self.max()),
+            tried: self.report.tried.len(),
+        }
+    }
+}
+
+fn kind_text(k: FailKind) -> &'static str {
+    match k {
+        FailKind::None => "открывается",
+        FailKind::Dns => "адрес не найден",
+        FailKind::Tcp => "нет TCP-соединения — блокировка по IP, поможет только VPN",
+        FailKind::Reset => "соединение сбрасывается (RST) — блокировка по имени сайта",
+        FailKind::TlsTimeout => "ClientHello без ответа — блокировка по имени сайта",
+        FailKind::Stall => "загрузка замирает после первых килобайт — замедление ТСПУ",
+        FailKind::Tls => "ошибка TLS — провайдер подменяет ответ",
+        FailKind::Other => "другая ошибка",
+    }
+}
+
+impl<'a> Detector<'a> {
     pub async fn run<E: Engine, F: FnMut(Progress)>(&self, engine: &mut E, mut on: F) -> Report {
+        let started = Instant::now();
         let mut rep = Report::default();
+        let mut targets: Vec<Target> = self.targets.iter().filter(|t| self.groups.contains(&t.group)).cloned().collect();
 
         // 1. DNS
-        let hosts: Vec<String> = self.targets.iter().map(|t| t.host.clone()).collect();
-        let resolved = join_all(hosts.iter().map(|h| async move { (h.clone(), resolve(h).await) })).await;
-        let ips: HashMap<String, Vec<IpAddr>> = resolved.into_iter().collect();
-        rep.dns = join_all(["www.youtube.com", "discord.com"].iter().map(|h| dns_check(h))).await;
-        on(Progress::Dns { checks: rep.dns.clone() });
+        let mut ips = resolve_all(&targets).await;
+        let dns_hosts: Vec<&str> = ["www.youtube.com", "discord.com", "telegram.org", "rutracker.org"]
+            .into_iter()
+            .filter(|h| targets.iter().any(|t| t.host == *h))
+            .collect();
+        rep.dns = join_all(dns_hosts.iter().map(|h| dns_check(h))).await;
+        rep.dns_spoofed = rep.dns.iter().any(|d| d.suspicious);
+        on(Progress::Dns { checks: rep.dns.clone(), spoofed: rep.dns_spoofed });
         if ips.values().all(|v| v.is_empty()) {
             rep.no_network = true;
-            on(Progress::Done { report: rep.clone() });
-            return rep;
+            return self.done(rep, started, &mut on);
         }
 
-        // 2. Без обхода
+        // 2. Диагностика без обхода (или с уже работающими стратегиями других групп)
         engine.stop().await;
-        let base = self.measure("baseline", "Без обхода", &ips).await;
-        rep.baseline = Some(base.clone());
-        on(Progress::Baseline { outcome: base.clone() });
-        if base.score == base.max_score {
-            rep.not_needed = true;
-            on(Progress::Done { report: rep.clone() });
-            return rep;
+        if !self.fixed.is_empty() {
+            let _ = engine.start(self.args(&[])).await;
         }
+        rep.baseline = measure(&targets, &ips, self.timeouts).await;
+        if let Some(node) = node_from(&rep.baseline) {
+            ips.insert(node.host.clone(), resolve(&node.host).await);
+            targets.push(node);
+        }
+        let mut searches: Vec<Search> = Vec::new();
+        for g in &self.groups {
+            let mine: Vec<(&Target, &ProbeResult)> = targets.iter().zip(&rep.baseline).filter(|(t, _)| t.group == *g).collect();
+            let mut gr = GroupReport { group: Some(*g), ..Default::default() };
+            for (t, r) in &mine {
+                gr.diagnosis.push(format!("{}: {}", t.host, kind_text(r.kind)));
+                if matches!(r.kind, FailKind::Tcp | FailKind::Dns) {
+                    gr.unreachable.push(t.id.clone());
+                }
+            }
+            let reachable: Vec<Target> = mine.iter().filter(|(t, _)| !gr.unreachable.contains(&t.id)).map(|(t, _)| (*t).clone()).collect();
+            gr.max_score = reachable.iter().map(|t| t.weight).sum();
+            gr.status = if mine.is_empty() || reachable.is_empty() {
+                GroupStatus::Unreachable
+            } else if mine.iter().filter(|(t, _)| !gr.unreachable.contains(&t.id)).all(|(_, r)| r.ok) {
+                GroupStatus::NotNeeded
+            } else {
+                GroupStatus::Searching
+            };
+            let phase = if gr.status == GroupStatus::Searching { Phase::Seeds } else { Phase::Done };
+            searches.push(Search {
+                group: *g,
+                targets: reachable,
+                phase,
+                queue: generator::seeds().into(),
+                keys: HashSet::new(),
+                verify: None,
+                final_list: VecDeque::new(),
+                report: gr,
+            });
+        }
+        on(Progress::Baseline { results: rep.baseline.clone(), groups: searches.iter().map(|s| s.report.clone()).collect() });
 
-        // 3. Перебор
-        let total = self.catalog.strategies.len();
-        for (i, s) in self.catalog.strategies.iter().enumerate() {
+        // 3–4. Поиск
+        let mut node_known = targets.iter().any(|t| t.id == "yt-node");
+        loop {
             if self.cancel.load(Ordering::Relaxed) {
                 rep.cancelled = true;
                 break;
             }
-            let mut outcome = self.try_strategy(engine, s, &ips).await;
-            on(Progress::Strategy { index: i, total, outcome: outcome.clone() });
-
-            if outcome.error.is_none() && outcome.score == outcome.max_score {
-                // 4. Повторная проверка, чтобы не выбрать случайно повезшую стратегию
-                on(Progress::Verifying { id: s.id.clone() });
-                let again = self.try_strategy(engine, s, &ips).await;
-                if again.score == again.max_score {
-                    outcome.avg_ms = (outcome.avg_ms + again.avg_ms) / 2;
-                    rep.tried.push(outcome);
-                    rep.best = Some(s.id.clone());
-                    break;
-                }
-                outcome.score = outcome.score.min(again.score);
+            if started.elapsed() > self.budget {
+                rep.timed_out = true;
+                break;
             }
-            rep.tried.push(outcome);
+            let mut picks: Vec<(usize, Pick)> = Vec::new();
+            for (i, s) in searches.iter_mut().enumerate() {
+                if let Some(p) = s.next(self.catalog) {
+                    picks.push((i, p));
+                }
+            }
+            if picks.is_empty() {
+                break;
+            }
+            rep.runs += 1;
+            let strategies: Vec<(Group, Strategy)> = picks
+                .iter()
+                .map(|(i, p)| {
+                    let s = &searches[*i];
+                    (s.group, match p {
+                        Pick::New(st) => st.clone(),
+                        Pick::Verify(k) => s.report.tried[*k].strategy.clone(),
+                    })
+                })
+                .collect();
+            let outcomes = self.run_step(engine, &searches, &picks, &strategies, &ips).await;
+
+            let mut live = Vec::new();
+            for ((i, pick), mut o) in picks.into_iter().zip(outcomes) {
+                // Видеосервер YouTube узнаётся из ответа redirector, когда он открылся.
+                if searches[i].group == Group::Youtube && !node_known {
+                    if let Some(node) = node_from(&o.results) {
+                        ips.insert(node.host.clone(), resolve(&node.host).await);
+                        searches[i].targets.push(node);
+                        node_known = true;
+                    }
+                }
+                o.stage = searches[i].phase.title().into();
+                let s = &mut searches[i];
+                match pick {
+                    Pick::New(_) => s.on_new(o.clone()),
+                    Pick::Verify(k) => s.on_verify(k, o.clone()),
+                }
+                live.push((i, o));
+            }
+            on(Progress::Step {
+                run: rep.runs,
+                elapsed: started.elapsed().as_secs(),
+                budget: self.budget.as_secs(),
+                groups: searches
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| s.live(live.iter().find(|(j, _)| *j == i).map(|(_, o)| o.clone())))
+                    .collect(),
+            });
         }
         engine.stop().await;
 
-        if rep.best.is_none() {
-            rep.best = rep
-                .tried
-                .iter()
-                .filter(|o| o.error.is_none() && o.score > base.score)
-                .max_by(|a, b| a.score.cmp(&b.score).then(b.avg_ms.cmp(&a.avg_ms)))
-                .map(|o| o.id.clone());
+        for mut s in searches {
+            if s.phase != Phase::Done {
+                s.finish();
+            }
+            rep.groups.push(s.report);
         }
+        self.done(rep, started, &mut on)
+    }
+
+    fn done<F: FnMut(Progress)>(&self, mut rep: Report, started: Instant, on: &mut F) -> Report {
+        rep.seconds = started.elapsed().as_secs();
         on(Progress::Done { report: rep.clone() });
         rep
     }
 
-    async fn try_strategy<E: Engine>(&self, engine: &mut E, s: &Strategy, ips: &HashMap<String, Vec<IpAddr>>) -> StrategyOutcome {
-        if let Err(e) = engine.start(self.args_testing(s)).await {
-            engine.stop().await;
-            return StrategyOutcome {
-                id: s.id.clone(), name: s.name.clone(), score: 0, max_score: self.max_score(),
-                avg_ms: 0, results: vec![], error: Some(e),
-            };
-        }
-        let res = self.measure(&s.id, &s.name, ips).await;
-        engine.stop().await;
-        res
-    }
-
-    fn args_testing(&self, s: &Strategy) -> Vec<String> {
+    /// Аргументы для шага подбора: кандидаты ищущих групп + закреплённые стратегии остальных.
+    fn args(&self, candidates: &[(Group, Strategy)]) -> Vec<String> {
         let mut opts = self.opts.clone();
         opts.testing = true;
-        build_args(&self.paths, s, &opts)
-    }
-
-    async fn measure(&self, id: &str, name: &str, ips: &HashMap<String, Vec<IpAddr>>) -> StrategyOutcome {
-        let to = self.timeouts;
-        let results: Vec<ProbeResult> = join_all(self.targets.iter().map(|t| {
-            let list = ips.get(&t.host).cloned().unwrap_or_default();
-            async move {
-                let mut last = None;
-                // До двух адресов: один узел CDN может быть недоступен сам по себе.
-                for ip in list.iter().take(2) {
-                    let r = probe_ip(t, *ip, to).await;
-                    if r.ok {
-                        return r;
-                    }
-                    last = Some(r);
-                }
-                last.unwrap_or(ProbeResult {
-                    target: t.id.clone(), group: t.group.clone(), ok: false, ms: 0, bytes: 0,
-                    status: None, error: Some("адрес не найден".into()),
-                })
+        let mut profiles: Vec<(Group, &Strategy)> = candidates.iter().map(|(g, s)| (*g, s)).collect();
+        for (g, s) in &self.fixed {
+            if !candidates.iter().any(|(c, _)| c == g) {
+                profiles.push((*g, s));
             }
-        }))
-        .await;
-
-        let score: u32 = self.targets.iter().zip(&results).filter(|(_, r)| r.ok).map(|(t, _)| t.weight).sum();
-        let ok_ms: Vec<u64> = results.iter().filter(|r| r.ok).map(|r| r.ms).collect();
-        let avg_ms = if ok_ms.is_empty() { 0 } else { ok_ms.iter().sum::<u64>() / ok_ms.len() as u64 };
-        StrategyOutcome {
-            id: id.into(), name: name.into(), score, max_score: self.max_score(), avg_ms, results, error: None,
         }
+        profiles.sort_by_key(|(g, _)| *g);
+        build_args(&self.paths, &profiles, &opts)
     }
+
+    async fn run_step<E: Engine>(
+        &self,
+        engine: &mut E,
+        searches: &[Search],
+        picks: &[(usize, Pick)],
+        strategies: &[(Group, Strategy)],
+        ips: &HashMap<String, Vec<IpAddr>>,
+    ) -> Vec<CandidateOutcome> {
+        if let Err(e) = engine.start(self.args(strategies)).await {
+            engine.stop().await;
+            if strategies.len() == 1 {
+                return vec![error_outcome(&strategies[0].1, searches[picks[0].0].max(), e)];
+            }
+            // Сломалась одна из стратегий — проверяем каждую отдельно, чтобы
+            // не наказать остальные группы.
+            let mut out = Vec::new();
+            for (k, (i, _)) in picks.iter().enumerate() {
+                let one = std::slice::from_ref(&strategies[k]);
+                out.push(match engine.start(self.args(one)).await {
+                    Err(e) => error_outcome(&one[0].1, searches[*i].max(), e),
+                    Ok(()) => self.score(&searches[*i], &one[0].1, ips).await,
+                });
+                engine.stop().await;
+            }
+            return out;
+        }
+        let groups: Vec<&Search> = picks.iter().map(|(i, _)| &searches[*i]).collect();
+        let all: Vec<Target> = groups.iter().flat_map(|s| s.targets.iter().cloned()).collect();
+        let results = measure(&all, ips, self.timeouts).await;
+        engine.stop().await;
+        groups
+            .iter()
+            .zip(strategies)
+            .map(|(s, (_, st))| outcome(st, &s.targets, results.iter().filter(|r| r.group == s.group).cloned().collect()))
+            .collect()
+    }
+
+    async fn score(&self, s: &Search, st: &Strategy, ips: &HashMap<String, Vec<IpAddr>>) -> CandidateOutcome {
+        let results = measure(&s.targets, ips, self.timeouts).await;
+        outcome(st, &s.targets, results)
+    }
+
+    /// Быстрая проверка групп при работающем движке (для самовосстановления):
+    /// (группа, баллы, максимум) по целям каждой группы.
+    pub async fn check(&self) -> Vec<(Group, u32, u32)> {
+        let targets: Vec<Target> = self.targets.iter().filter(|t| self.groups.contains(&t.group)).cloned().collect();
+        let ips = resolve_all(&targets).await;
+        let results = measure(&targets, &ips, self.timeouts).await;
+        self.groups
+            .iter()
+            .map(|g| {
+                let (mut sc, mut max) = (0, 0);
+                for (t, r) in targets.iter().zip(&results).filter(|(t, _)| t.group == *g) {
+                    max += t.weight;
+                    if r.ok {
+                        sc += t.weight;
+                    }
+                }
+                (*g, sc, max)
+            })
+            .collect()
+    }
+}
+
+fn node_from(results: &[ProbeResult]) -> Option<Target> {
+    results.iter().find(|r| r.ok && r.target == "yt-video").and_then(|r| r.body.as_deref()).and_then(youtube_node_target)
+}
+
+fn error_outcome(s: &Strategy, max: u32, e: String) -> CandidateOutcome {
+    CandidateOutcome {
+        strategy: s.clone(), score: 0, min_score: 0, max_score: max, avg_ms: 0, runs: 1,
+        stage: String::new(), results: vec![], error: Some(e),
+    }
+}
+
+fn outcome(s: &Strategy, targets: &[Target], results: Vec<ProbeResult>) -> CandidateOutcome {
+    let max: u32 = targets.iter().map(|t| t.weight).sum();
+    let score: u32 = targets.iter().filter(|t| results.iter().any(|r| r.target == t.id && r.ok)).map(|t| t.weight).sum();
+    let ok_ms: Vec<u64> = results.iter().filter(|r| r.ok).map(|r| r.ms).collect();
+    let avg_ms = if ok_ms.is_empty() { 0 } else { ok_ms.iter().sum::<u64>() / ok_ms.len() as u64 };
+    CandidateOutcome {
+        strategy: s.clone(), score, min_score: score, max_score: max, avg_ms, runs: 1,
+        stage: String::new(), results, error: None,
+    }
+}
+
+async fn resolve_all(targets: &[Target]) -> HashMap<String, Vec<IpAddr>> {
+    let mut hosts: Vec<String> = targets.iter().map(|t| t.host.clone()).collect();
+    hosts.sort();
+    hosts.dedup();
+    join_all(hosts.into_iter().map(|h| async move {
+        let v = resolve(&h).await;
+        (h, v)
+    }))
+    .await
+    .into_iter()
+    .collect()
+}
+
+async fn measure(targets: &[Target], ips: &HashMap<String, Vec<IpAddr>>, to: Timeouts) -> Vec<ProbeResult> {
+    join_all(targets.iter().map(|t| {
+        let list = ips.get(&t.host).cloned().unwrap_or_default();
+        async move {
+            let mut last = None;
+            // До двух адресов: один узел CDN может быть недоступен сам по себе.
+            for ip in list.iter().take(2) {
+                let r = probe_ip(t, *ip, to).await;
+                if r.ok {
+                    return r;
+                }
+                // Блокировка по IP на первом адресе — пробуем второй; иначе
+                // результат второго адреса скорее всего такой же.
+                let tcp = r.kind == FailKind::Tcp;
+                last = Some(r);
+                if !tcp {
+                    break;
+                }
+            }
+            last.unwrap_or_else(|| ProbeResult::failed(t, FailKind::Dns, "адрес не найден"))
+        }
+    }))
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct FakeEngine { started: Vec<Vec<String>> }
+    fn st(id: &str) -> Strategy {
+        Strategy::new(id, id, &[], &["multisplit:pos=1".to_string()])
+    }
+
+    fn o(id: &str, score: u32, max: u32) -> CandidateOutcome {
+        let mut c = outcome(&st(id), &[], vec![]);
+        c.score = score;
+        c.min_score = score;
+        c.max_score = max;
+        c
+    }
+
+    fn search() -> Search {
+        Search {
+            group: Group::Discord,
+            targets: vec![],
+            phase: Phase::Seeds,
+            queue: generator::seeds().into(),
+            keys: HashSet::new(),
+            verify: None,
+            final_list: VecDeque::new(),
+            report: GroupReport { group: Some(Group::Discord), ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn full_candidate_is_verified_twice_then_found() {
+        let c = Catalog::embedded();
+        let mut s = search();
+        let Some(Pick::New(first)) = s.next(&c) else { panic!() };
+        s.on_new(o(&first.id, 5, 5));
+        for _ in 0..2 {
+            let Some(Pick::Verify(i)) = s.next(&c) else { panic!("ожидалась перепроверка") };
+            s.on_verify(i, o(&first.id, 5, 5));
+        }
+        assert_eq!(s.phase, Phase::Done);
+        assert_eq!(s.report.status, GroupStatus::Found);
+        assert_eq!(s.report.best.as_ref().unwrap().id, first.id);
+        assert!(s.next(&c).is_none());
+    }
+
+    #[test]
+    fn flaky_candidate_is_dropped_and_search_continues() {
+        let c = Catalog::embedded();
+        let mut s = search();
+        let Some(Pick::New(first)) = s.next(&c) else { panic!() };
+        s.on_new(o(&first.id, 5, 5));
+        let Some(Pick::Verify(i)) = s.next(&c) else { panic!() };
+        s.on_verify(i, o(&first.id, 2, 5));
+        assert!(matches!(s.next(&c), Some(Pick::New(_))));
+        assert_eq!(s.report.tried[0].min_score, 2);
+    }
+
+    #[test]
+    fn exhausted_search_picks_most_stable_partial() {
+        let c = Catalog::embedded();
+        let mut s = search();
+        let mut n = 0;
+        while let Some(p) = s.next(&c) {
+            n += 1;
+            assert!(n < 500, "поиск не заканчивается");
+            match p {
+                Pick::New(st) => {
+                    let sc = if st.id == "dis-1-midsld" { 3 } else if st.id == "split-2" { 4 } else { 0 };
+                    s.on_new(o(&st.id, sc, 5));
+                }
+                // split-2 при перепроверке нестабилен, dis-1-midsld стабилен
+                Pick::Verify(i) => {
+                    let id = s.report.tried[i].strategy.id.clone();
+                    s.on_verify(i, o(&id, if id == "split-2" { 1 } else { 3 }, 5));
+                }
+            }
+        }
+        assert_eq!(s.report.status, GroupStatus::Partial);
+        assert_eq!(s.report.best.as_ref().unwrap().id, "dis-1-midsld");
+        // разведка + расширение + каталог + финальные перепроверки
+        assert!(n > 30, "{n}");
+    }
+
+    struct FakeEngine {
+        started: Vec<Vec<String>>,
+    }
     impl Engine for FakeEngine {
         async fn start(&mut self, args: Vec<String>) -> Result<(), String> {
             self.started.push(args);
@@ -203,20 +705,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn engine_errors_are_reported_not_fatal() {
+    async fn engine_errors_are_reported_per_group() {
         let cat = Catalog::embedded();
         let d = Detector {
             catalog: &cat,
             targets: vec![],
-            paths: EnginePaths { dir: "C:/E".into(), hostlist: "C:/E/l.txt".into() },
+            paths: EnginePaths { dir: "C:/E".into(), lists: "C:/L".into() },
             opts: BuildOptions::default(),
             timeouts: Timeouts::default(),
             cancel: Arc::new(AtomicBool::new(false)),
+            budget: Duration::from_secs(60),
+            groups: vec![Group::Youtube, Group::Discord],
+            fixed: vec![(Group::Telegram, st("tg"))],
         };
         let mut e = FakeEngine { started: vec![] };
-        let ips = HashMap::new();
-        let o = d.try_strategy(&mut e, &cat.strategies[0], &ips).await;
-        assert!(o.error.is_some());
+        let mut a = search();
+        a.group = Group::Youtube;
+        let b = search();
+        let searches = vec![a, b];
+        let picks = vec![(0, Pick::New(st("a"))), (1, Pick::New(st("b")))];
+        let strategies = vec![(Group::Youtube, st("a")), (Group::Discord, st("b"))];
+        let out = d.run_step(&mut e, &searches, &picks, &strategies, &HashMap::new()).await;
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|o| o.error.is_some()));
+        // общий запуск + по одному на группу
+        assert_eq!(e.started.len(), 3);
         assert!(e.started[0].iter().any(|a| a == "--wf-priority=2000"));
+        assert!(e.started[0].iter().any(|a| a.ends_with("telegram.txt")), "закреплённая стратегия Telegram должна остаться");
     }
 }

@@ -47,32 +47,49 @@ impl Catalog {
     /// аргументы попадают в командную строку winws2, поэтому разрешён только
     /// узкий набор символов и только имена известных Lua-функций.
     pub fn validate(&self) -> Result<(), String> {
-        const FUNCS: &[&str] = &[
-            "fake", "multisplit", "multidisorder", "fakedsplit", "fakeddisorder",
-            "hostfakesplit", "syndata", "wssize", "tcpseg", "oob", "send", "drop", "pktmod",
-        ];
         if self.strategies.is_empty() {
             return Err("каталог стратегий пуст".into());
         }
         let mut seen = std::collections::HashSet::new();
         for s in &self.strategies {
-            if s.id.is_empty() || !s.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-                return Err(format!("некорректный id стратегии: {:?}", s.id));
-            }
+            s.validate()?;
             if !seen.insert(s.id.clone()) {
                 return Err(format!("повтор id стратегии: {}", s.id));
             }
-            if s.desync.is_empty() {
-                return Err(format!("у стратегии {} нет действий", s.id));
+        }
+        Ok(())
+    }
+}
+
+impl Strategy {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, pre: &[&str], desync: &[String]) -> Self {
+        Strategy { id: id.into(), name: name.into(), pre: pre.iter().map(|s| s.to_string()).collect(), desync: desync.to_vec() }
+    }
+
+    /// Ключ для поиска одинаковых стратегий с разными id.
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.pre.join(" "), self.desync.join(" "))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        const FUNCS: &[&str] = &[
+            "fake", "multisplit", "multidisorder", "fakedsplit", "fakeddisorder",
+            "hostfakesplit", "syndata", "wssize", "tcpseg", "oob", "send", "drop", "pktmod",
+        ];
+        let s = self;
+        if s.id.is_empty() || s.id.len() > 80 || !s.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(format!("некорректный id стратегии: {:?}", s.id));
+        }
+        if s.desync.is_empty() {
+            return Err(format!("у стратегии {} нет действий", s.id));
+        }
+        for a in s.pre.iter().chain(s.desync.iter()) {
+            let func = a.split(':').next().unwrap_or("");
+            if !FUNCS.contains(&func) {
+                return Err(format!("стратегия {}: неизвестная функция {:?}", s.id, func));
             }
-            for a in s.pre.iter().chain(s.desync.iter()) {
-                let func = a.split(':').next().unwrap_or("");
-                if !FUNCS.contains(&func) {
-                    return Err(format!("стратегия {}: неизвестная функция {:?}", s.id, func));
-                }
-                if !a.chars().all(|c| c.is_ascii_alphanumeric() || ":=,.-+#_".contains(c)) {
-                    return Err(format!("стратегия {}: недопустимые символы в {:?}", s.id, a));
-                }
+            if !a.chars().all(|c| c.is_ascii_alphanumeric() || ":=,.-+#_".contains(c)) {
+                return Err(format!("стратегия {}: недопустимые символы в {:?}", s.id, a));
             }
         }
         Ok(())

@@ -1,8 +1,12 @@
 //! Настройки, установка файлов движка и автозапуск.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use zcore::autodetect::Report;
+use zcore::catalog::Strategy;
+use zcore::lists::Group;
 
 /// Рабочая папка в C:\ProgramData: путь без пробелов и кириллицы.
 /// cygwin-сборка winws2 и драйвер WinDivert надёжнее работают с ASCII-путями,
@@ -16,63 +20,118 @@ pub fn engine_dir() -> PathBuf {
     data_dir().join("engine")
 }
 
-pub fn hostlist_path() -> PathBuf {
-    data_dir().join("hostlist.txt")
+pub fn lists_dir() -> PathBuf {
+    data_dir().join("lists")
 }
 
 fn settings_path() -> PathBuf {
     data_dir().join("settings.json")
 }
 
+fn report_path() -> PathBuf {
+    data_dir().join("report.json")
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Выбранная стратегия (id из каталога).
-    pub strategy: Option<String>,
+    /// Подобранная стратегия для каждой группы. Нет записи — обход группе не нужен
+    /// или не нашёлся.
+    pub strategies: BTreeMap<Group, Strategy>,
     /// Включать обход при запуске программы.
     pub enabled: bool,
     pub autostart: bool,
     pub quic: bool,
     pub discord_voice: bool,
-    /// Дополнительные домены пользователя.
+    /// Фоновая проверка и переподбор отвалившейся группы.
+    #[serde(default = "default_true")]
+    pub self_heal: bool,
+    /// Локальный прокси для Telegram Desktop.
+    pub telegram_proxy: bool,
+    /// Секрет прокси (hex, 16 байт). Создаётся один раз, чтобы ссылка не менялась.
+    pub tg_secret: String,
+    pub tg_port: u16,
+    /// Дополнительные домены пользователя (группа «Сайты»).
     pub custom_domains: Vec<String>,
-    /// Последний отчёт автоподбора (для экрана «результаты»).
-    pub last_report: Option<zcore::autodetect::Report>,
+    /// Прежние настройки DNS сетевых адаптеров (JSON от PowerShell).
+    /// Есть значение — защищённый DNS включён программой.
+    pub dns_backup: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            strategy: None,
+            strategies: BTreeMap::new(),
             enabled: false,
             autostart: false,
             quic: true,
             discord_voice: true,
+            self_heal: true,
+            telegram_proxy: false,
+            tg_secret: String::new(),
+            tg_port: zcore::tgproxy::DEFAULT_PORT,
             custom_domains: vec![],
-            last_report: None,
+            dns_backup: None,
         }
     }
 }
 
 impl Settings {
     pub fn load() -> Self {
-        fs::read_to_string(settings_path())
+        let mut s: Settings = fs::read_to_string(settings_path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Стратегии из файла попадают в командную строку: проверяем, как каталог с сервера.
+        s.strategies.retain(|_, st| st.validate().is_ok());
+        if s.tg_port == 0 {
+            s.tg_port = zcore::tgproxy::DEFAULT_PORT;
+        }
+        s
     }
 
     pub fn save(&self) -> Result<(), String> {
-        fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-        let tmp = settings_path().with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, settings_path()).map_err(|e| e.to_string())
+        write_atomic(&settings_path(), &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?)
     }
 
-    pub fn write_hostlist(&self) -> Result<(), String> {
-        fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-        fs::write(hostlist_path(), zcore::lists::compose(&self.custom_domains)).map_err(|e| e.to_string())
+    pub fn write_lists(&self) -> Result<(), String> {
+        fs::create_dir_all(lists_dir()).map_err(|e| e.to_string())?;
+        for g in Group::ALL {
+            fs::write(lists_dir().join(g.list_file()), zcore::lists::compose(g, &self.custom_domains)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
+
+    /// Секрет Telegram-прокси; создаётся при первом обращении.
+    pub fn tg_secret(&mut self) -> [u8; 16] {
+        if let Some(v) = zcore::util::unhex(&self.tg_secret).filter(|v| v.len() == 16) {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&v);
+            return a;
+        }
+        let s = zcore::tgproxy::new_secret();
+        self.tg_secret = zcore::util::hex(&s);
+        s
+    }
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+pub fn load_report() -> Option<Report> {
+    fs::read_to_string(report_path()).ok().and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub fn save_report(r: &Report) -> Result<(), String> {
+    write_atomic(&report_path(), &serde_json::to_vec(r).map_err(|e| e.to_string())?)
 }
 
 /// Копирует файлы движка из ресурсов установщика в ProgramData.
@@ -182,5 +241,127 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
     {
         let _ = (enable, TASK_NAME, xml_escape(""));
         Err("автозапуск доступен только в Windows".into())
+    }
+}
+
+// ---------------- защищённый DNS ----------------
+
+#[cfg(windows)]
+fn powershell(script: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let file = data_dir().join("dns.ps1");
+    fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
+    // UTF-8 с BOM: иначе Windows PowerShell 5 читает скрипт в кодировке ANSI.
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(script.as_bytes());
+    fs::write(&file, bytes).map_err(|e| e.to_string())?;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&file)
+        .creation_flags(NO_WINDOW)
+        .output()
+        .map_err(|e| format!("PowerShell: {e}"))?;
+    let _ = fs::remove_file(&file);
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("PowerShell: {}", if err.is_empty() { stdout } else { err }));
+    }
+    Ok(stdout)
+}
+
+/// Скрипт: запомнить DNS физических адаптеров, поставить Cloudflare и
+/// разрешить Windows 11 шифровать запросы (DoH). Адаптеры VPN не трогаем.
+#[cfg(windows)]
+const DNS_ENABLE_PS: &str = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$state = @()
+$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface })
+if ($adapters.Count -eq 0) { throw 'нет подключённых сетевых адаптеров' }
+foreach ($a in $adapters) {
+  $g = $a.InterfaceGuid
+  $v4 = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$g" -ErrorAction SilentlyContinue).NameServer
+  $v6 = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$g" -ErrorAction SilentlyContinue).NameServer
+  $state += [pscustomobject]@{ index = $a.ifIndex; v4 = "$v4"; v6 = "$v6" }
+}
+$doh = $true
+foreach ($ip in '1.1.1.1','1.0.0.1','2606:4700:4700::1111','2606:4700:4700::1001') {
+  & netsh dns add encryption server=$ip dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes udpfallback=no 2>&1 | Out-Null
+  & netsh dns set encryption server=$ip dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes udpfallback=no 2>&1 | Out-Null
+  if ($LASTEXITCODE -ne 0) { $doh = $false }
+}
+foreach ($a in $adapters) {
+  try { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses ('1.1.1.1','1.0.0.1','2606:4700:4700::1111','2606:4700:4700::1001') }
+  catch { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses ('1.1.1.1','1.0.0.1') }
+}
+Clear-DnsClientCache
+[pscustomobject]@{ adapters = $state; doh = $doh } | ConvertTo-Json -Compress -Depth 4
+"#;
+
+#[cfg(windows)]
+const DNS_RESTORE_PS: &str = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$s = Get-Content -Raw -Encoding UTF8 -Path $env:SHMELPK_DNS_BACKUP | ConvertFrom-Json
+foreach ($x in @($s.adapters)) {
+  $list = @()
+  foreach ($v in @($x.v4, $x.v6)) { if ($v) { $list += ($v -split '[ ,]' | Where-Object { $_ }) } }
+  try {
+    if ($list.Count -gt 0) { Set-DnsClientServerAddress -InterfaceIndex $x.index -ServerAddresses $list }
+    else { Set-DnsClientServerAddress -InterfaceIndex $x.index -ResetServerAddresses }
+  } catch { }
+}
+Clear-DnsClientCache
+'ok'
+"#;
+
+/// Включить защищённый DNS. Возвращает (резервная копия прежних настроек, шифрование включено).
+pub fn dns_enable() -> Result<(String, bool), String> {
+    #[cfg(windows)]
+    {
+        let out = powershell(DNS_ENABLE_PS)?;
+        let json = out.lines().last().unwrap_or("").to_string();
+        let v: serde_json::Value = serde_json::from_str(&json).map_err(|_| format!("неожиданный ответ PowerShell: {out}"))?;
+        Ok((json, v.get("doh").and_then(|d| d.as_bool()).unwrap_or(false)))
+    }
+    #[cfg(not(windows))]
+    Err("доступно только в Windows".into())
+}
+
+/// Вернуть DNS адаптеров, как было до включения.
+pub fn dns_restore(backup: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let file = data_dir().join("dns-backup.json");
+        fs::write(&file, backup).map_err(|e| e.to_string())?;
+        std::env::set_var("SHMELPK_DNS_BACKUP", &file);
+        let r = powershell(DNS_RESTORE_PS).map(|_| ());
+        let _ = fs::remove_file(&file);
+        r
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = backup;
+        Err("доступно только в Windows".into())
+    }
+}
+
+/// Открыть ссылку (tg://, https://) программой по умолчанию.
+/// Через url.dll, а не cmd: в ссылке есть «&», который cmd понял бы как команду.
+pub fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("доступно только в Windows".into())
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "shmelpk-zapret"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "ShmelPK Zapret — обход блокировок YouTube и Discord на базе zapret2"
 license = "MIT"

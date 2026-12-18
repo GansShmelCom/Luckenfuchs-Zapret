@@ -1,10 +1,12 @@
 //! Сборка командной строки winws2.
 //!
-//! Структура повторяет preset2_example.cmd из bol-van/zapret-win-bundle:
-//! профиль HTTP, профиль TLS (меняется при подборе), профиль QUIC и профиль
-//! для голосовых соединений Discord/STUN. Профили разделяются `--new`.
+//! Структура повторяет preset2_example.cmd из bol-van/zapret-win-bundle,
+//! но TLS-профилей несколько: по одному на группу (YouTube, Discord,
+//! Telegram, сайты), у каждого свой список доменов и своя стратегия.
+//! Профили разделяются `--new`; соединение попадает в первый подходящий.
 
 use crate::catalog::Strategy;
+use crate::lists::Group;
 use std::path::{Path, PathBuf};
 
 /// Где лежат файлы движка. Все пути абсолютные.
@@ -12,13 +14,16 @@ use std::path::{Path, PathBuf};
 pub struct EnginePaths {
     /// Папка с winws2.exe, cygwin1.dll, WinDivert.dll, WinDivert64.sys, lua\, files\, windivert.filter\
     pub dir: PathBuf,
-    /// Сгенерированный список доменов, к которым применяется обход.
-    pub hostlist: PathBuf,
+    /// Папка со списками доменов групп (youtube.txt, discord.txt, …).
+    pub lists: PathBuf,
 }
 
 impl EnginePaths {
     pub fn exe(&self) -> PathBuf {
         self.dir.join("winws2.exe")
+    }
+    pub fn hostlist(&self, g: Group) -> PathBuf {
+        self.lists.join(g.list_file())
     }
     fn p(&self, rel: &str) -> String {
         path_str(&self.dir.join(rel))
@@ -45,8 +50,8 @@ impl Default for BuildOptions {
     }
 }
 
-pub fn build_args(paths: &EnginePaths, s: &Strategy, o: &BuildOptions) -> Vec<String> {
-    let hostlist = format!("--hostlist={}", path_str(&paths.hostlist));
+pub fn build_args(paths: &EnginePaths, profiles: &[(Group, &Strategy)], o: &BuildOptions) -> Vec<String> {
+    let hl = |g: Group| format!("--hostlist={}", path_str(&paths.hostlist(g)));
     let mut a: Vec<String> = Vec::new();
 
     if o.testing {
@@ -63,43 +68,38 @@ pub fn build_args(paths: &EnginePaths, s: &Strategy, o: &BuildOptions) -> Vec<St
     a.push(format!("--lua-init=@{}", paths.p("lua/zapret-lib.lua")));
     a.push(format!("--lua-init=@{}", paths.p("lua/zapret-antidpi.lua")));
     a.push("--lua-init=fake_default_tls = tls_mod(fake_default_tls,'rnd,rndsni')".into());
+    // ClientHello с именем www.google.com: шаблон для seqovl_pattern=tls_google.
+    a.push("--lua-init=tls_google = tls_mod(fake_default_tls,'sni=www.google.com')".into());
     if o.quic {
         a.push(format!("--blob=quic_google:@{}", paths.p("files/quic_initial_www_google_com.bin")));
     }
 
-    // HTTP (tcp/80)
+    // HTTP (tcp/80) — для всех групп одна проверенная стратегия.
+    a.extend(["--filter-tcp=80".into(), "--filter-l7=http".into()]);
+    a.extend(Group::ALL.iter().map(|g| hl(*g)));
     a.extend([
-        "--filter-tcp=80".into(),
-        "--filter-l7=http".into(),
-        hostlist.clone(),
         "--out-range=-d10".into(),
         "--payload=http_req".into(),
         "--lua-desync=fake:blob=fake_default_http:ip_autottl=-2,3-20:tcp_md5".into(),
         "--lua-desync=fakedsplit:ip_autottl=-2,3-20:tcp_md5".into(),
-        "--new".into(),
     ]);
 
-    // TLS (tcp/443) — подбираемая часть
-    a.extend([
-        "--filter-tcp=443".into(),
-        "--filter-l7=tls".into(),
-        hostlist.clone(),
-        "--out-range=-d10".into(),
-    ]);
-    for p in &s.pre {
-        a.push(format!("--lua-desync={p}"));
-    }
-    a.push("--payload=tls_client_hello".into());
-    for d in &s.desync {
-        a.push(format!("--lua-desync={d}"));
+    // TLS (tcp/443) — свой профиль на каждую группу.
+    for (g, s) in profiles {
+        a.extend(["--new".into(), "--filter-tcp=443".into(), "--filter-l7=tls".into(), hl(*g), "--out-range=-d10".into()]);
+        for p in &s.pre {
+            a.push(format!("--lua-desync={p}"));
+        }
+        a.push("--payload=tls_client_hello".into());
+        for d in &s.desync {
+            a.push(format!("--lua-desync={d}"));
+        }
     }
 
     if o.quic {
+        a.extend(["--new".into(), "--filter-udp=443".into(), "--filter-l7=quic".into()]);
+        a.extend([Group::Youtube, Group::Discord, Group::Other].iter().map(|g| hl(*g)));
         a.extend([
-            "--new".into(),
-            "--filter-udp=443".into(),
-            "--filter-l7=quic".into(),
-            hostlist.clone(),
             "--payload=quic_initial".into(),
             "--lua-desync=fake:blob=quic_google:repeats=11".into(),
         ]);
@@ -120,14 +120,30 @@ mod tests {
     use super::*;
     use crate::catalog::Catalog;
 
+    fn paths() -> EnginePaths {
+        EnginePaths { dir: "C:/E".into(), lists: "C:/L".into() }
+    }
+
     #[test]
-    fn builds_example_like_args() {
-        let paths = EnginePaths { dir: "C:/E".into(), hostlist: "C:/E/list.txt".into() };
+    fn builds_profile_per_group() {
         let c = Catalog::embedded();
-        let a = build_args(&paths, c.get("wssize-split").unwrap(), &BuildOptions::default());
+        let yt = c.get("wssize-split").unwrap();
+        let dc = c.get("split-1-midsld").unwrap();
+        let a = build_args(&paths(), &[(Group::Youtube, yt), (Group::Discord, dc)], &BuildOptions::default());
         let joined = a.join(" ");
-        assert!(joined.contains("--filter-tcp=443 --filter-l7=tls --hostlist=C:/E/list.txt --out-range=-d10 --lua-desync=wssize:wsize=1:scale=6 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld"));
-        assert_eq!(a.iter().filter(|x| *x == "--new").count(), 3);
+        assert!(joined.contains("--filter-tcp=443 --filter-l7=tls --hostlist=C:/L/youtube.txt --out-range=-d10 --lua-desync=wssize:wsize=1:scale=6 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld"));
+        assert!(joined.contains("--hostlist=C:/L/discord.txt --out-range=-d10 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld"));
+        // http + 2 tls + quic + voice = 4 разделителя
+        assert_eq!(a.iter().filter(|x| *x == "--new").count(), 4);
         assert!(!joined.contains("wf-priority"));
+        assert!(joined.contains("tls_google"));
+    }
+
+    #[test]
+    fn testing_mode_and_no_profiles() {
+        let o = BuildOptions { quic: false, discord_voice: false, testing: true };
+        let a = build_args(&paths(), &[], &o);
+        assert_eq!(a[0], "--wf-priority=2000");
+        assert_eq!(a.iter().filter(|x| *x == "--new").count(), 0);
     }
 }

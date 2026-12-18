@@ -1,6 +1,60 @@
-//! Список доменов, к которым применяется обход.
-//! Обход включается только для них, остальной трафик (банки, госуслуги, игры)
-//! идёт как обычно и не ломается.
+//! Группы сервисов и списки доменов, к которым применяется обход.
+//!
+//! Обход включается только для этих доменов, остальной трафик (банки,
+//! госуслуги, игры) идёт как обычно. Для каждой группы подбирается своя
+//! стратегия: YouTube живёт на серверах Google, Discord — на Cloudflare,
+//! и ТСПУ провайдера часто ведёт себя с ними по-разному.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Group {
+    Youtube,
+    Discord,
+    Telegram,
+    Other,
+}
+
+impl Group {
+    pub const ALL: [Group; 4] = [Group::Youtube, Group::Discord, Group::Telegram, Group::Other];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Group::Youtube => "youtube",
+            Group::Discord => "discord",
+            Group::Telegram => "telegram",
+            Group::Other => "other",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::Youtube => "YouTube",
+            Group::Discord => "Discord",
+            Group::Telegram => "Telegram",
+            Group::Other => "Сайты",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Group> {
+        Group::ALL.into_iter().find(|g| g.id() == s)
+    }
+
+    pub fn domains(self) -> &'static [&'static str] {
+        match self {
+            Group::Youtube => YOUTUBE,
+            Group::Discord => DISCORD,
+            Group::Telegram => TELEGRAM,
+            Group::Other => OTHER,
+        }
+    }
+
+    /// Имя файла списка доменов группы.
+    pub fn list_file(self) -> String {
+        format!("{}.txt", self.id())
+    }
+}
 
 pub const YOUTUBE: &[&str] = &[
     "youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com",
@@ -12,28 +66,42 @@ pub const YOUTUBE: &[&str] = &[
 pub const DISCORD: &[&str] = &[
     "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media",
     "discordcdn.com", "discord.dev", "discord.new", "discord.gift", "discord.co",
-    "discordstatus.com", "dis.gd", "discord-attachments-uploads-prd.storage.googleapis.com",
+    "discordstatus.com", "dis.gd", "discordsays.com", "discord-activities.com",
+    "discord-attachments-uploads-prd.storage.googleapis.com",
 ];
 
-pub const OTHER: &[&str] = &["rutracker.org", "rutracker.cc", "x.com", "twimg.com", "instagram.com", "cdninstagram.com", "facebook.com", "fbcdn.net"];
+/// Веб-адреса Telegram: сайт, Telegram Web и WebSocket-входы kwsN.web.telegram.org,
+/// через которые работает встроенный прокси для Telegram Desktop.
+pub const TELEGRAM: &[&str] = &[
+    "telegram.org", "t.me", "telegram.me", "telegra.ph", "telesco.pe", "tdesktop.com",
+    "cdn-telegram.org",
+];
 
-/// Собирает итоговый файл: встроенные группы + домены пользователя.
-/// Домены пользователя проходят нормализацию, мусорные строки отбрасываются.
-pub fn compose(custom: &[String]) -> String {
-    let mut out: Vec<String> = Vec::new();
-    for d in YOUTUBE.iter().chain(DISCORD).chain(OTHER) {
-        out.push((*d).to_string());
-    }
-    for raw in custom {
-        if let Some(d) = normalize(raw) {
-            if !out.contains(&d) {
-                out.push(d);
+pub const OTHER: &[&str] = &[
+    "rutracker.org", "rutracker.cc", "x.com", "twimg.com", "instagram.com", "cdninstagram.com",
+    "facebook.com", "fbcdn.net",
+];
+
+/// Список доменов группы. Домены пользователя добавляются в группу «Сайты».
+pub fn compose(group: Group, custom: &[String]) -> String {
+    let mut out: Vec<String> = group.domains().iter().map(|d| d.to_string()).collect();
+    if group == Group::Other {
+        for raw in custom {
+            if let Some(d) = normalize(raw) {
+                if !out.contains(&d) {
+                    out.push(d);
+                }
             }
         }
     }
     let mut s = out.join("\n");
     s.push('\n');
     s
+}
+
+/// Входит ли хост в список группы (совпадение домена или поддомена).
+pub fn group_contains(group: Group, host: &str) -> bool {
+    group.domains().iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 /// "https://www.Example.com/path" -> "www.example.com". None, если это не домен.
@@ -64,6 +132,16 @@ mod tests {
         assert_eq!(normalize("example.com:443").as_deref(), Some("example.com"));
         assert_eq!(normalize("not a domain"), None);
         assert_eq!(normalize("# comment"), None);
-        assert!(compose(&["kinopoisk.ru".into()]).contains("\nkinopoisk.ru\n"));
+        assert!(compose(Group::Other, &["kinopoisk.ru".into()]).contains("\nkinopoisk.ru\n"));
+        assert!(!compose(Group::Youtube, &["kinopoisk.ru".into()]).contains("kinopoisk"));
+    }
+
+    #[test]
+    fn groups_roundtrip() {
+        for g in Group::ALL {
+            assert_eq!(Group::parse(g.id()), Some(g));
+        }
+        assert!(group_contains(Group::Telegram, "kws2.web.telegram.org"));
+        assert!(!group_contains(Group::Telegram, "notelegram.org"));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "zcore"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "ShmelPK Zapret: каталог стратегий, сборка аргументов winws2, проверка доступности и автоподбор"
 license = "MIT"
@@ -13,6 +13,10 @@ webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures = "0.3"
+aes = "0.8"
+ctr = "0.9"
+sha2 = "0.10"
+rand = "0.8"
 
 [dev-dependencies]
 rcgen = "0.13"
