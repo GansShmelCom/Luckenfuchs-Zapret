@@ -131,8 +131,11 @@ mod tests {
         let dc = c.get("split-1-midsld").unwrap();
         let a = build_args(&paths(), &[(Group::Youtube, yt), (Group::Discord, dc)], &BuildOptions::default());
         let joined = a.join(" ");
-        assert!(joined.contains("--filter-tcp=443 --filter-l7=tls --hostlist=C:/L/youtube.txt --out-range=-d10 --lua-desync=wssize:wsize=1:scale=6 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld"));
-        assert!(joined.contains("--hostlist=C:/L/discord.txt --out-range=-d10 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld"));
+        // Путь склеивается по правилам ОС: в Windows через «\\», в Linux через «/».
+        let yt = path_str(&paths().hostlist(Group::Youtube));
+        let dcl = path_str(&paths().hostlist(Group::Discord));
+        assert!(joined.contains(&format!("--filter-tcp=443 --filter-l7=tls --hostlist={yt} --out-range=-d10 --lua-desync=wssize:wsize=1:scale=6 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld")), "{joined}");
+        assert!(joined.contains(&format!("--hostlist={dcl} --out-range=-d10 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld")), "{joined}");
         // http + 2 tls + quic + voice = 4 разделителя
         assert_eq!(a.iter().filter(|x| *x == "--new").count(), 4);
         assert!(!joined.contains("wf-priority"));
