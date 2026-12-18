@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShmelPK Zapret</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 1.5l13 7.5v15l-13 7.5-13-7.5V9z" fill="#ffc400"/><path d="M16 4.5l10.4 6v12L16 28.5 5.6 22.5v-12z" fill="#141418"/><rect x="10" y="10.5" width="12" height="2.6" rx="1.3" fill="#ffc400"/><rect x="10" y="14.7" width="12" height="2.6" rx="1.3" fill="#ffc400"/><rect x="10" y="18.9" width="12" height="2.6" rx="1.3" fill="#ffc400"/></svg>
+    <div><b>ShmelPK Zapret</b><span>обход блокировок YouTube и Discord</span></div>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="home" aria-selected="true">Главная</button>
+    <button role="tab" data-tab="strategies">Стратегии</button>
+    <button role="tab" data-tab="settings">Настройки</button>
+    <button role="tab" data-tab="log">Журнал</button>
+  </nav>
+</header>
+
+<div id="alert" class="alert" role="alert" hidden>
+  <p id="alert-text"></p>
+  <div class="alert-actions"><button id="alert-foreign" class="btn small" hidden>Остановить чужие</button><button id="alert-close" class="btn small ghost">Закрыть</button></div>
+</div>
+
+<main>
+<!-- Главная -->
+<section id="tab-home" class="tab">
+  <div class="hero">
+    <div class="power">
+      <button id="power" class="power-btn" aria-pressed="false"><span id="power-label">Включить</span></button>
+    </div>
+    <div class="hero-text">
+      <p class="status" id="status">Обход выключен</p>
+      <p class="muted" id="strategy-line">Стратегия ещё не выбрана</p>
+      <div class="row">
+        <button id="detect" class="btn">Подобрать автоматически</button>
+        <button id="cancel" class="btn ghost" hidden>Отменить</button>
+      </div>
+      <p class="hint">Подбор проверяет YouTube, Discord и заблокированные сайты с каждой стратегией по очереди и оставляет ту, что открывает всё. Занимает 1–3 минуты. Обход на это время выключается.</p>
+    </div>
+  </div>
+
+  <div id="dns-warning" class="card warn" hidden>
+    <h3>DNS провайдера подменяет адреса</h3>
+    <p>Ваш провайдер выдаёт неверный адрес для <b id="dns-host"></b>. Обход DPI тут не поможет: браузер просто не найдёт сервер. Включите защищённый DNS:</p>
+    <ul>
+      <li>Chrome / Edge / Яндекс: Настройки → Конфиденциальность и безопасность → «Использовать безопасный DNS» → Cloudflare (1.1.1.1).</li>
+      <li>Firefox: Настройки → Приватность → «DNS через HTTPS» → Максимальная защита.</li>
+      <li>Windows 11: Параметры → Сеть и Интернет → ваше подключение → DNS → 1.1.1.1, шифрование «Только зашифрованный».</li>
+    </ul>
+  </div>
+
+  <div id="progress-card" class="card" hidden>
+    <div class="progress-head"><h3 id="progress-title">Подбор стратегии</h3><span id="progress-count" class="muted"></span></div>
+    <div class="bar"><div id="bar-fill"></div></div>
+    <table class="results">
+      <thead><tr><th>Стратегия</th><th>YouTube</th><th>Discord</th><th>Сайты</th><th>Время</th></tr></thead>
+      <tbody id="results"></tbody>
+    </table>
+  </div>
+</section>
+
+<!-- Стратегии -->
+<section id="tab-strategies" class="tab" hidden>
+  <div class="card">
+    <h3>Выбор вручную</h3>
+    <p class="muted">Обычно хватает автоподбора. Если YouTube или Discord перестали открываться, запустите подбор заново: провайдеры меняют настройки фильтров. Каталог от <span id="catalog-date"></span>.</p>
+    <ul id="strategy-list" class="slist"></ul>
+  </div>
+</section>
+
+<!-- Настройки -->
+<section id="tab-settings" class="tab" hidden>
+  <form id="settings" class="card">
+    <h3>Настройки</h3>
+    <label class="check"><input type="checkbox" id="s-autostart"> Запускать вместе с Windows и сразу включать обход</label>
+    <label class="check"><input type="checkbox" id="s-quic"> Обход для QUIC (HTTP/3) — ускоряет YouTube в Chrome</label>
+    <label class="check"><input type="checkbox" id="s-voice"> Голосовые каналы Discord</label>
+    <label for="s-domains" class="field">Свои сайты для обхода, по одному на строку</label>
+    <textarea id="s-domains" rows="6" placeholder="example.com"></textarea>
+    <p class="hint">YouTube, Discord, rutracker, X, Instagram и Facebook уже в списке. Остальной трафик идёт без изменений, банки и госуслуги не затрагиваются.</p>
+    <div class="row"><button class="btn" type="submit">Сохранить</button><span id="saved" class="muted" role="status"></span></div>
+  </form>
+  <div class="card">
+    <h3>Не работает?</h3>
+    <p class="muted">Если подбор ничего не нашёл, провайдер блокирует на уровне адресов. В этом случае поможет только VPN — подключите подписку ShmelPK.</p>
+    <p class="muted">Версия <span id="version"></span>. Движок: zapret2 (bol-van), драйвер WinDivert.</p>
+  </div>
+</section>
+
+<!-- Журнал -->
+<section id="tab-log" class="tab" hidden>
+  <div class="card">
+    <div class="progress-head"><h3>Журнал движка</h3><button id="log-copy" class="btn small ghost">Скопировать</button></div>
+    <pre id="log" class="log"></pre>
+  </div>
+</section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
