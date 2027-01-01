@@ -25,6 +25,10 @@ impl EnginePaths {
     pub fn hostlist(&self, g: Group) -> PathBuf {
         self.lists.join(g.list_file())
     }
+    /// Сайты, которые пользователь велел не трогать.
+    pub fn exclude(&self) -> PathBuf {
+        self.lists.join("exclude.txt")
+    }
     fn p(&self, rel: &str) -> String {
         path_str(&self.dir.join(rel))
     }
@@ -58,6 +62,7 @@ const DISCORD_TCP: &str = "2053,2083,2087,2096,8443";
 
 pub fn build_args(paths: &EnginePaths, profiles: &[(Group, &Strategy)], o: &BuildOptions) -> Vec<String> {
     let hl = |g: Group| format!("--hostlist={}", path_str(&paths.hostlist(g)));
+    let ex = format!("--hostlist-exclude={}", path_str(&paths.exclude()));
     let mut a: Vec<String> = Vec::new();
 
     if o.testing {
@@ -69,7 +74,7 @@ pub fn build_args(paths: &EnginePaths, profiles: &[(Group, &Strategy)], o: &Buil
     if ws {
         a.extend(["--wf-tcp-empty=1".into(), "--ipcache-hostname=1".into()]);
     }
-    if o.quic {
+    if o.quic || discord {
         a.push(format!("--wf-raw-part=@{}", paths.p("windivert.filter/windivert_part.quic_initial_ietf.txt")));
     }
     if o.discord_voice {
@@ -94,7 +99,7 @@ pub fn build_args(paths: &EnginePaths, profiles: &[(Group, &Strategy)], o: &Buil
     }
 
     // HTTP (tcp/80) — для всех групп одна проверенная стратегия.
-    a.extend(["--filter-tcp=80".into(), "--filter-l7=http".into()]);
+    a.extend(["--filter-tcp=80".into(), "--filter-l7=http".into(), ex.clone()]);
     a.extend(Group::ALL.iter().map(|g| hl(*g)));
     a.extend([
         "--out-range=-d10".into(),
@@ -108,6 +113,7 @@ pub fn build_args(paths: &EnginePaths, profiles: &[(Group, &Strategy)], o: &Buil
         a.extend([
             "--new".into(),
             "--filter-tcp=443".into(),
+            ex.clone(),
             "--hostlist-domains=googlevideo.com".into(),
             "--payload=all".into(),
             "--lua-desync=wssize_first_retry".into(),
@@ -120,7 +126,7 @@ pub fn build_args(paths: &EnginePaths, profiles: &[(Group, &Strategy)], o: &Buil
     // TLS (tcp/443) — свой профиль на каждую группу.
     for (g, s) in profiles {
         let ports = if *g == Group::Discord { format!("--filter-tcp=443,{DISCORD_TCP}") } else { "--filter-tcp=443".into() };
-        a.extend(["--new".into(), ports, "--filter-l7=tls".into(), hl(*g), "--out-range=-d10".into()]);
+        a.extend(["--new".into(), ports, "--filter-l7=tls".into(), ex.clone(), hl(*g), "--out-range=-d10".into()]);
         for p in &s.pre {
             a.push(format!("--lua-desync={p}"));
         }
@@ -130,9 +136,23 @@ pub fn build_args(paths: &EnginePaths, profiles: &[(Group, &Strategy)], o: &Buil
         }
     }
 
+    // Discord: QUIC не маскируем, а отбрасываем. Если рукопожатие QUIC пройдёт, а данные
+    // потом замрут, программа ждёт ответа и на TCP не переходит. Без ответа на первый
+    // пакет она сразу идёт по TCP, где работает подобранная и проверенная стратегия.
+    if discord {
+        a.extend([
+            "--new".into(),
+            "--filter-udp=443".into(),
+            "--filter-l7=quic".into(),
+            ex.clone(),
+            hl(Group::Discord),
+            "--payload=quic_initial".into(),
+            "--lua-desync=drop".into(),
+        ]);
+    }
     if o.quic {
-        a.extend(["--new".into(), "--filter-udp=443".into(), "--filter-l7=quic".into()]);
-        a.extend([Group::Youtube, Group::Discord, Group::Other].iter().map(|g| hl(*g)));
+        a.extend(["--new".into(), "--filter-udp=443".into(), "--filter-l7=quic".into(), ex.clone()]);
+        a.extend([Group::Youtube, Group::Other].iter().map(|g| hl(*g)));
         a.extend([
             "--payload=quic_initial".into(),
             "--lua-desync=fake:blob=quic_google:repeats=11".into(),
@@ -166,14 +186,16 @@ mod tests {
         let a = build_args(&paths(), &[(Group::Youtube, yt), (Group::Discord, dc)], &BuildOptions::default());
         let joined = a.join(" ");
         // Путь склеивается по правилам ОС: в Windows через «\\», в Linux через «/».
-        let yt = path_str(&paths().hostlist(Group::Youtube));
+        let (ex, yt) = (path_str(&paths().exclude()), path_str(&paths().hostlist(Group::Youtube)));
         let dcl = path_str(&paths().hostlist(Group::Discord));
-        assert!(joined.contains(&format!("--filter-tcp=443 --filter-l7=tls --hostlist={yt} --out-range=-d10 --lua-desync=wssize:wsize=1:scale=6 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld")), "{joined}");
+        assert!(joined.contains(&format!("--filter-tcp=443 --filter-l7=tls --hostlist-exclude={ex} --hostlist={yt} --out-range=-d10 --lua-desync=wssize:wsize=1:scale=6 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld")), "{joined}");
         assert!(joined.contains(&format!("--hostlist={dcl} --out-range=-d10 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld")), "{joined}");
         assert!(joined.contains("--wf-tcp-out=80,443,2053") && joined.contains("--filter-tcp=443,2053"));
         assert!(!joined.contains("--blob=fs_"), "лишние заготовки не загружаются");
-        // http + 2 tls + quic + voice = 4 разделителя
-        assert_eq!(a.iter().filter(|x| *x == "--new").count(), 4);
+        // http + 2 tls + quic Discord + quic + voice = 5 разделителей
+        assert_eq!(a.iter().filter(|x| *x == "--new").count(), 5);
+        let drop = a.iter().position(|x| x == "--lua-desync=drop").unwrap();
+        assert!(a[drop - 2].contains("discord.txt"), "QUIC отбрасывается только для Discord");
         assert!(!joined.contains("wf-priority"));
         assert!(joined.contains("tls_google"));
     }
@@ -199,8 +221,9 @@ mod tests {
         let dir = std::env::var("ENGINE_DIR").unwrap();
         let p = EnginePaths { dir: dir.into(), lists: std::env::var("LISTS_DIR").unwrap().into() };
         for g in Group::ALL {
-            std::fs::write(p.hostlist(g), crate::lists::compose(g, &[])).unwrap();
+            std::fs::write(p.hostlist(g), crate::lists::compose(g.domains().iter().copied())).unwrap();
         }
+        std::fs::write(p.exclude(), crate::lists::compose([])).unwrap();
         let c = Catalog::embedded();
         let mut all = crate::generator::seeds();
         all.extend(crate::generator::expand(&["md5", "seq", "ts", "badsum", "ttl"]));

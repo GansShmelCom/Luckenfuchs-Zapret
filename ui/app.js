@@ -22,14 +22,16 @@
   };
 
   // ---------- вкладки ----------
-  document.querySelectorAll('.tabs button').forEach((b) => {
-    b.addEventListener('click', () => {
-      document.querySelectorAll('.tabs button').forEach((x) => x.setAttribute('aria-selected', String(x === b)));
-      document.querySelectorAll('.tab').forEach((t) => { t.hidden = t.id !== 'tab-' + b.dataset.tab; });
-      if (b.dataset.tab === 'log') refreshLog();
-      if (b.dataset.tab === 'strategies') loadReport();
-    });
-  });
+  function go(tab) {
+    const nav = ['strategies', 'log'].includes(tab) ? 'settings' : tab;
+    document.querySelectorAll('.tabs button').forEach((x) => x.setAttribute('aria-selected', String(x.dataset.tab === nav)));
+    document.querySelectorAll('.tab').forEach((t) => { t.hidden = t.id !== 'tab-' + tab; });
+    window.scrollTo(0, 0);
+    if (tab === 'log') refreshLog();
+    if (tab === 'strategies') loadReport();
+  }
+  document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => go(b.dataset.tab)));
+  document.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => go(b.dataset.go)));
 
   // ---------- сообщения ----------
   function showError(msg) {
@@ -65,8 +67,8 @@
   const ADVICE = {
     partial: 'Если мешает, подберите стратегию заново.',
     not_needed: 'Обход не нужен.',
-    failed: 'Подходящей стратегии не нашлось. Поможет VPN ShmelPK.',
-    unreachable: 'Обход здесь бессилен. Поможет VPN ShmelPK.',
+    failed: 'Подходящей стратегии не нашлось. Поможет VPN.',
+    unreachable: 'Обход здесь бессилен. Поможет VPN.',
   };
 
   function render(s) {
@@ -76,17 +78,17 @@
     const power = $('power');
     power.setAttribute('aria-pressed', String(on));
     power.classList.toggle('busy', s.detecting);
-    power.classList.toggle('go', !on && !s.detecting);
     power.disabled = s.detecting;
     $('power-label').textContent = s.detecting ? 'Подбираю' : on ? 'Выключить' : ready ? 'Включить' : 'Начать';
-    $('status').textContent = s.detecting ? 'Ищу, что откроет сайты' : on ? 'Обход включён' : 'Обход выключен';
-    $('status').classList.toggle('on', on);
+    $('status').textContent = s.detecting ? 'Ищу лазейку' : s.game && s.game.mode === 'off' && s.settings.enabled ? 'Обход на паузе' : on ? 'Обход включён' : 'Обход выключен';
+    $('hero').classList.toggle('on', on);
+    $('hero').classList.toggle('busy', s.detecting);
     $('status-line').textContent = s.detecting
       ? 'Сайты могут открываться с перебоями. Окно можно закрыть, подбор продолжится.'
-      : on ? 'Если какой-то сайт перестал открываться, подберите стратегию заново.'
-        : ready ? 'Нажмите «Включить», всё уже подобрано.'
+      : on ? 'Сервисы из списка открываются как обычно.'
+        : ready ? 'Всё уже подобрано, осталось включить.'
           : s.has_report ? 'В прошлый раз включать было нечего. Если сайты не открываются, попробуйте ещё раз.'
-            : 'Нажмите «Начать». Программа сама выяснит, как блокирует провайдер, и подберёт обход. Это займёт до 10 минут.';
+            : 'Программа сама выяснит, как блокирует провайдер, и подберёт обход. Это займёт до 10 минут. VPN на это время выключите.';
     $('detect').hidden = s.detecting || !ready;
     $('cancel').hidden = !s.detecting;
     $('progress').hidden = !s.detecting;
@@ -95,6 +97,12 @@
     if (s.setup_error) showError(s.setup_error);
     renderGroups(s);
     renderTg(s.tg);
+    renderLists(s);
+    renderGames(s);
+    $('update-card').hidden = !s.update;
+    $('update-version').textContent = s.update || '';
+    $('update-install').disabled = s.updating;
+    $('update-install').textContent = s.updating ? 'Скачиваю…' : 'Обновить';
     renderDns(s);
     $('video-state').textContent = !s.groups.some((g) => g.id === 'youtube' && g.strategy) ? ''
       : s.video_mode_on ? 'Сейчас помощь видео включена.' : 'Сейчас помощь видео выключена.';
@@ -107,17 +115,201 @@
   }
 
   function renderGroups(s) {
-    $('groups').hidden = !s.has_report;
-    $('groups').replaceChildren(...s.groups.map((g) => {
-      const c = el('div', 'gcard');
-      let [cls, text] = HEALTH[g.status] || ['', 'Не проверялся'];
+    const shown = s.groups.filter((g) => g.on);
+    $('groups').hidden = !s.has_report || !shown.length;
+    $('groups').replaceChildren(...shown.map((g) => {
+      const c = el('li', 'gcard');
+      let [cls, text] = HEALTH[g.status] || ['', 'Ещё не проверялся'];
       let hint = ADVICE[g.status] || '';
-      if (g.strategy && !s.running && !s.detecting) { cls = ''; text = 'Обход выключен'; hint = ''; }
+      if (!s.running && !s.detecting) { cls = ''; text = g.strategy ? 'Готов к включению' : text; if (g.strategy) hint = ''; }
       if (g.id === 'telegram' && ['failed', 'unreachable'].includes(g.status)) hint = 'Для программы на компьютере есть прокси ниже.';
-      c.append(el('b', '', g.id === 'telegram' ? 'Telegram Web' : g.title), el('p', 'health ' + cls, text));
-      if (hint) c.append(el('p', 'muted small', hint));
+      const name = el('div', 'name', g.id === 'telegram' ? 'Telegram Web' : g.id === 'other' ? 'Остальные сайты' : g.title);
+      const st = el('div', 'state');
+      st.append(el('span', 'health ' + cls, text));
+      if (hint) st.append(el('small', '', hint));
+      c.append(name, st);
+      if (g.strategy && s.running && !s.detecting) {
+        const b = el('button', 'btn small quiet', 'Другой способ');
+        b.title = 'Если сервис на самом деле не открывается';
+        b.addEventListener('click', () => nextWay(g));
+        c.append(b);
+      }
       return c;
     }));
+  }
+
+  // ---------- сайты ----------
+  const act = (cmd, args) => call(cmd, args).catch(() => null).finally(load);
+  function toggle(on, label, click) {
+    const b = el('button', 'sw');
+    b.type = 'button';
+    b.setAttribute('role', 'switch');
+    b.setAttribute('aria-checked', String(on));
+    b.setAttribute('aria-label', label);
+    b.addEventListener('click', click);
+    return b;
+  }
+  // Перерисовываем только при изменениях: иначе фокус клавиатуры терялся бы каждые три секунды.
+  const drawn = {};
+  const changed = (key, v) => { const j = JSON.stringify(v); if (drawn[key] === j) return false; drawn[key] = j; return true; };
+
+  function renderLists(s) {
+    if (changed('services', [s.services, s.detecting])) {
+      $('services').replaceChildren(...s.services.map((v) => {
+        const li = el('li');
+        const t = el('div', '', v.title);
+        if (v.note) t.append(el('small', '', v.note));
+        const b = toggle(v.on, v.title, () => { b.disabled = true; act('set_service', { id: v.id, on: !v.on }); });
+        b.disabled = s.detecting;
+        li.append(t, b);
+        return li;
+      }));
+    }
+    for (const [list, items] of [['bypass', s.settings.custom_domains], ['exclude', s.settings.exclude]]) {
+      if (!changed(list, items)) continue;
+      $('list-' + list).replaceChildren(...(items.length ? items.map((d) => {
+        const li = el('li', '', d);
+        const b = el('button', 'x', '×');
+        b.setAttribute('aria-label', 'Убрать ' + d);
+        b.addEventListener('click', () => act('remove_site', { list, domain: d }));
+        li.append(b);
+        return li;
+      }) : [el('li', 'empty', 'Пока пусто')]));
+    }
+  }
+
+  async function addSites(list, text) {
+    const bad = await call('add_sites', { list, text });
+    if (bad && bad.length) showError('Это не похоже на адрес сайта: ' + bad.join(', '));
+    await load();
+  }
+  document.querySelectorAll('form[data-list]').forEach((f) => f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = f.querySelector('input');
+    if (!input.value.trim()) return input.focus();
+    try { await addSites(f.dataset.list, input.value); input.value = ''; } catch (_) { /* уже показано */ }
+  }));
+
+  function verdict(r) {
+    if (r.verdict === 'not_found') return ['bad', 'Такого сайта нет', 'Проверьте, нет ли в адресе опечатки.'];
+    if (r.verdict === 'by_ip') return ['bad', 'Закрыт по IP или не работает', 'Обход здесь не поможет, нужен VPN.'];
+    if (r.verdict === 'refuses') return ['part', 'Сайт сам отказывает в доступе', 'Скорее всего, он не пускает посетителей из вашей страны. Поможет только VPN.'];
+    if (r.verdict === 'opens') {
+      if (r.via_bypass) return ['ok', 'Открывается через обход', 'Всё настроено, ничего делать не нужно.'];
+      return ['ok', 'Открывается и без обхода', r.listed || r.excluded ? '' : 'Добавлять его никуда не нужно.'];
+    }
+    if (r.excluded) return ['bad', 'Заблокирован, но стоит в исключениях', 'Уберите его из списка «Никогда не трогать».', 'bypass'];
+    if (r.via_bypass) return ['part', 'Обход включён, но сайт не открылся', 'На главной нажмите «Другой способ» у остальных сайтов.'];
+    if (r.listed) return ['part', 'Заблокирован, обход сейчас выключен', 'Включите обход на главной и проверьте ещё раз.'];
+    return ['part', 'Заблокирован, обход может помочь', 'Добавьте сайт, и программа откроет его через обход.', 'bypass'];
+  }
+  async function testSite(url) {
+    const box = $('test-result');
+    $('test-btn').disabled = true;
+    box.hidden = false;
+    box.replaceChildren(el('p', 'muted', 'Проверяю, это до 20 секунд…'));
+    try {
+      const r = await invoke('test_site', { url });
+      const [cls, head, text, add] = verdict(r);
+      box.replaceChildren(el('b', 'health ' + cls, `${r.host}: ${head.charAt(0).toLowerCase() + head.slice(1)}`));
+      if (text) box.append(el('p', '', text));
+      if (r.dns_spoofed) box.append(el('p', '', 'Ещё провайдер подменяет адрес этого сайта. Включите шифрованный DNS в настройках.'));
+      if (add) {
+        const b = el('button', 'btn small', 'Добавить и проверить');
+        b.addEventListener('click', async () => {
+          b.disabled = true;
+          try { await addSites('bypass', r.host); await testSite(r.host); } catch (_) { b.disabled = false; }
+        });
+        box.append(b);
+      }
+    } catch (e) { box.hidden = true; showError(e); }
+    $('test-btn').disabled = false;
+  }
+  $('test-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = $('test-url').value.trim();
+    if (v) testSite(v); else $('test-url').focus();
+  });
+
+  // ---------- игры ----------
+  function renderGames(s) {
+    const g = s.game;
+    $('game-card').hidden = !g || !s.settings.enabled;
+    if (g) $('game-text').textContent = g.mode === 'off' ? `Запущена ${g.exe}, обход на паузе. Он включится, когда вы закроете игру.` : `Запущена ${g.exe}. Голос Discord сейчас идёт без обхода, остальное работает.`;
+    $('games-card').hidden = !s.settings.games.length;
+    if (!changed('games', s.settings.games)) return;
+    $('games').replaceChildren(...s.settings.games.map((x) => {
+      const li = el('li');
+      const sel = el('select');
+      sel.setAttribute('aria-label', 'Что делать, пока запущена ' + x.exe);
+      for (const [v, t] of [['gentle', 'Не трогать голос и пинг'], ['off', 'Выключать обход']]) {
+        const o = el('option', '', t);
+        o.value = v;
+        sel.append(o);
+      }
+      sel.value = x.mode;
+      sel.addEventListener('change', () => act('set_game', { exe: x.exe, mode: sel.value }));
+      const b = el('button', 'btn small quiet', 'Убрать');
+      b.addEventListener('click', () => act('set_game', { exe: x.exe, mode: null }));
+      li.append(el('div', 'name', x.exe), sel, b);
+      return li;
+    }));
+  }
+  const addGame = (exe) => call('set_game', { exe, mode: 'gentle' }).then(load);
+  $('apps-load').addEventListener('click', async () => {
+    const list = await call('list_apps').catch(() => null);
+    if (!list) return;
+    $('apps').hidden = false;
+    $('apps').replaceChildren(...(list.length ? list.map((w) => {
+      const li = el('li');
+      const b = el('button', '', w.title);
+      b.append(el('small', '', w.exe));
+      b.addEventListener('click', () => addGame(w.exe).then(() => { $('apps').hidden = true; }).catch(() => {}));
+      li.append(b);
+      return li;
+    }) : [el('li', 'empty', 'Открытых программ не нашлось. Запустите игру и нажмите ещё раз.')]));
+  });
+  $('game-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const i = $('game-exe');
+    if (!i.value.trim()) return i.focus();
+    addGame(i.value).then(() => { i.value = ''; }).catch(() => {});
+  });
+
+  // ---------- обновления и поддержка ----------
+  $('update-install').addEventListener('click', () => act('install_update'));
+  $('update-check').addEventListener('click', async () => {
+    $('update-check').disabled = true;
+    try {
+      const v = await invoke('check_update');
+      if (v) go('home'); else showInfo('У вас последняя версия.');
+    } catch (e) { showError(e); }
+    $('update-check').disabled = false;
+  });
+  const copy = (text, done) => navigator.clipboard.writeText(text).then(() => showInfo(done)).catch(() => showError('Не удалось скопировать.'));
+  $('support-open').addEventListener('click', () => call('open_support').catch(() => {}));
+  $('support-copy').addEventListener('click', () => copy('@panopticon88', 'Имя скопировано. Вставьте его в поиск Telegram.'));
+  $('support-log').addEventListener('click', async () => copy((await invoke('get_log')).join('\n'), 'Журнал скопирован. Вставьте его в сообщение.'));
+  try { $('s-theme').value = localStorage.getItem('theme') || ''; } catch (_) { /* хранилище недоступно */ }
+  $('s-theme').addEventListener('input', (e) => {
+    e.stopPropagation(); // применяется сразу, сохранять форму не нужно
+    const t = e.target.value;
+    if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+    try { localStorage.setItem('theme', t); } catch (_) { /* хранилище недоступно */ }
+  });
+
+  // Проверка пройдена, а программа или браузер всё равно не открывают: меняем стратегию.
+  async function nextWay(g) {
+    $('alert').hidden = true;
+    showInfo(`${g.title}: проверяю другие способы. Обычно до двух минут.`);
+    $('progress-count').textContent = `Ищу другой способ для ${g.title}`;
+    try {
+      const name = await invoke('next_strategy', { group: g.id });
+      showInfo(`${g.title}: включён другой способ (${name}). ` + (g.id === 'discord'
+        ? 'Теперь полностью закройте Discord (значок у часов → «Выйти») и откройте снова.'
+        : 'Обновите страницу, лучше в новом окне браузера.') + ' Если не помогло, нажмите ещё раз.');
+    } catch (e) { $('info').hidden = true; showError(e); }
+    load();
   }
 
   const size = (n) => n < 1048576 ? `${Math.round(n / 1024)} КБ` : `${(n / 1048576).toFixed(1)} МБ`;
@@ -136,7 +328,7 @@
     const route = state.settings.tg_route;
     let advice = '';
     if (known && !tgTesting) {
-      if (!tg.direct_ok && !tg.cf_ok) advice = state.running ? 'Оба пути закрыты. Поможет VPN ShmelPK.' : 'Оба пути закрыты. Включите обход выше и проверьте ещё раз.';
+      if (!tg.direct_ok && !tg.cf_ok) advice = state.running ? 'Оба пути закрыты. Поможет VPN.' : 'Оба пути закрыты. Включите обход выше и проверьте ещё раз.';
       else if (route === 'direct' && !tg.direct_ok) advice = 'Прямой путь закрыт. Разрешите Cloudflare в настройках Telegram.';
       else if (route === 'cloudflare' && !tg.cf_ok) advice = 'Путь через Cloudflare закрыт. Выберите в настройках Telegram прямой.';
     }
@@ -322,7 +514,7 @@
     $('s-heal').checked = s.self_heal;
     $('s-quic').checked = s.quic;
     $('s-voice').checked = s.discord_voice;
-    $('s-domains').value = (s.custom_domains || []).join('\n');
+    $('s-update').checked = s.auto_update;
     $('s-video').value = s.video_mode;
     $('s-route').value = s.tg_route;
     $('s-cf').value = s.tg_cf_domain;
@@ -332,19 +524,19 @@
     e.preventDefault();
     $('saved').textContent = 'Сохраняю…';
     try {
-      const rejected = await invoke('save_settings', { form: {
+      await invoke('save_settings', { form: {
         autostart: $('s-autostart').checked,
         quic: $('s-quic').checked,
         discordVoice: $('s-voice').checked,
         selfHeal: $('s-heal').checked,
-        customDomains: $('s-domains').value,
+        autoUpdate: $('s-update').checked,
         videoMode: $('s-video').value,
         tgRoute: $('s-route').value,
         tgCfDomain: $('s-cf').value,
         tgPort: Number($('s-port').value),
       } });
       settingsDirty = false;
-      $('saved').textContent = rejected.length ? 'Сохранено. Пропущены строки: ' + rejected.join(', ') : 'Сохранено';
+      $('saved').textContent = 'Сохранено';
       load();
     } catch (err) { $('saved').textContent = ''; showError(err); }
   });

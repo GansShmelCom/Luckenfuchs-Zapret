@@ -11,3 +11,5 @@ ShmelPK Zapret — оболочка. Обход выполняют сторон�
 | Схема Telegram-прокси (obfuscated2 → WebSocket) и список доменов Cloudflare, портирована на Rust | Flowseal (tg-ws-proxy) | MIT | https://github.com/Flowseal/tg-ws-proxy |
 
 Сборка для Windows взята из https://github.com/bol-van/zapret-win-bundle (версия зафиксирована в `.github/workflows/build.yml`).
+
+Шрифты интерфейса: Grenze Gotisch (Omnibus-Type) и Golos Text (Paratype), лицензия SIL OFL 1.1, тексты лежат в `ui/fonts/`.

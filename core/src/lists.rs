@@ -41,12 +41,13 @@ impl Group {
         Group::ALL.into_iter().find(|g| g.id() == s)
     }
 
+    /// Домены группы. У «Сайтов» своих нет: они собираются из включённых сервисов.
     pub fn domains(self) -> &'static [&'static str] {
         match self {
             Group::Youtube => YOUTUBE,
             Group::Discord => DISCORD,
             Group::Telegram => TELEGRAM,
-            Group::Other => OTHER,
+            Group::Other => &[],
         }
     }
 
@@ -77,29 +78,65 @@ pub const TELEGRAM: &[&str] = &[
     "cdn-telegram.org",
 ];
 
-pub const OTHER: &[&str] = &[
-    "rutracker.org", "rutracker.cc", "x.com", "twitter.com", "t.co", "twimg.com", "instagram.com",
-    "cdninstagram.com", "threads.com", "threads.net", "facebook.com", "fb.com", "fbcdn.net",
-    "whatsapp.com", "whatsapp.net", "signal.org", "linkedin.com", "licdn.com", "wikipedia.org",
-    "wikimedia.org",
+/// Сервис, который пользователь включает и выключает одним переключателем.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Service {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub note: &'static str,
+    pub group: Group,
+    pub domains: &'static [&'static str],
+    /// Включён, пока пользователь не решил иначе.
+    pub default_on: bool,
+}
+
+const fn svc(id: &'static str, title: &'static str, note: &'static str, group: Group, default_on: bool, domains: &'static [&'static str]) -> Service {
+    Service { id, title, note, group, domains, default_on }
+}
+
+pub const SERVICES: &[Service] = &[
+    svc("youtube", "YouTube", "Сайт и видео", Group::Youtube, true, YOUTUBE),
+    svc("discord", "Discord", "Чат, голос и обновления", Group::Discord, true, DISCORD),
+    svc("telegram", "Telegram Web", "Версия для браузера", Group::Telegram, true, TELEGRAM),
+    svc("instagram", "Instagram и Threads", "", Group::Other, true, &["instagram.com", "cdninstagram.com", "threads.com", "threads.net"]),
+    svc("facebook", "Facebook", "", Group::Other, true, &["facebook.com", "fb.com", "fbcdn.net", "facebook.net", "messenger.com"]),
+    svc("whatsapp", "WhatsApp", "Сайт и программа, без звонков", Group::Other, true, &["whatsapp.com", "whatsapp.net"]),
+    svc("x", "X (Twitter)", "", Group::Other, true, &["x.com", "twitter.com", "t.co", "twimg.com"]),
+    svc("signal", "Signal", "", Group::Other, true, &["signal.org"]),
+    svc("linkedin", "LinkedIn", "", Group::Other, true, &["linkedin.com", "licdn.com"]),
+    svc("rutracker", "RuTracker", "", Group::Other, true, &["rutracker.org", "rutracker.cc"]),
+    svc("wikipedia", "Википедия", "", Group::Other, true, &["wikipedia.org", "wikimedia.org"]),
+    svc("roblox", "Roblox", "Сайт и вход в игру", Group::Other, false, &["roblox.com", "rbxcdn.com"]),
+    svc("snapchat", "Snapchat", "", Group::Other, false, &["snapchat.com", "snap.com", "sc-cdn.net"]),
+    svc("viber", "Viber", "Без звонков", Group::Other, false, &["viber.com"]),
+    svc("soundcloud", "SoundCloud", "", Group::Other, false, &["soundcloud.com", "sndcdn.com"]),
+    svc("twitch", "Twitch", "", Group::Other, false, &["twitch.tv", "ttvnw.net", "jtvnw.net"]),
+    svc("patreon", "Patreon", "", Group::Other, false, &["patreon.com", "patreonusercontent.com"]),
+    svc("github", "GitHub", "Сайт и загрузка файлов", Group::Other, false, &["github.com", "githubusercontent.com", "githubassets.com"]),
+    svc("proton", "Proton", "Почта", Group::Other, false, &["proton.me", "protonmail.com"]),
+    svc("speedtest", "Speedtest", "", Group::Other, false, &["speedtest.net", "ookla.com"]),
 ];
 
-/// Список доменов группы. `extra` — дополнительные домены: пользователя для группы
-/// «Сайты», запасного маршрута Cloudflare для группы «Telegram».
-pub fn compose(group: Group, extra: &[String]) -> String {
-    let mut out: Vec<String> = group.domains().iter().map(|d| d.to_string()).collect();
-    if matches!(group, Group::Other | Group::Telegram) {
-        for raw in extra {
-            if let Some(d) = normalize(raw) {
-                if !out.contains(&d) {
-                    out.push(d);
-                }
-            }
+/// Заглушка для пустого списка: пустой файл движок понял бы как «все сайты подряд».
+const NOTHING: &str = "nothing.invalid";
+
+/// Текст файла списка из доменов: без повторов и никогда не пустой.
+pub fn compose<'a>(domains: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for d in domains.into_iter().filter_map(normalize) {
+        if !out.contains(&d) {
+            out.push(d);
         }
     }
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
+    if out.is_empty() {
+        out.push(NOTHING.into());
+    }
+    out.join("\n") + "\n"
+}
+
+/// Совпадает ли хост с доменом из списка или его поддоменом.
+pub fn covers(list: &[String], host: &str) -> bool {
+    list.iter().any(|d| host == d || host.strip_suffix(d.as_str()).is_some_and(|p| p.ends_with('.')))
 }
 
 /// Входит ли хост в список группы (совпадение домена или поддомена).
@@ -135,8 +172,22 @@ mod tests {
         assert_eq!(normalize("example.com:443").as_deref(), Some("example.com"));
         assert_eq!(normalize("not a domain"), None);
         assert_eq!(normalize("# comment"), None);
-        assert!(compose(Group::Other, &["kinopoisk.ru".into()]).contains("\nkinopoisk.ru\n"));
-        assert!(!compose(Group::Youtube, &["kinopoisk.ru".into()]).contains("kinopoisk"));
+        assert_eq!(compose(["a.ru", "https://A.ru/x", "b.ru"]), "a.ru\nb.ru\n");
+        assert_eq!(compose([]), "nothing.invalid\n", "пустой список не должен означать «всё»");
+        let l = vec!["example.com".to_string()];
+        assert!(covers(&l, "www.example.com") && covers(&l, "example.com") && !covers(&l, "badexample.com"));
+    }
+
+    #[test]
+    fn services_are_valid() {
+        let mut seen = std::collections::HashSet::new();
+        for s in SERVICES {
+            assert!(seen.insert(s.id));
+            for d in s.domains {
+                assert_eq!(normalize(d).as_deref(), Some(*d));
+                assert!(seen.insert(d), "домен {d} указан дважды");
+            }
+        }
     }
 
     #[test]

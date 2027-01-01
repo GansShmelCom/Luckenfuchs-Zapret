@@ -3,20 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ShmelPK Zapret</title>
+<title>Lückenfuchs</title>
 <link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
 </head>
 <body>
 <header class="top">
-  <div class="brand">
-    <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 1.5l13 7.5v15l-13 7.5-13-7.5V9z" fill="#ffc400"/><path d="M16 4.5l10.4 6v12L16 28.5 5.6 22.5v-12z" fill="#141418"/><rect x="10" y="10.5" width="12" height="2.6" rx="1.3" fill="#ffc400"/><rect x="10" y="14.7" width="12" height="2.6" rx="1.3" fill="#ffc400"/><rect x="10" y="18.9" width="12" height="2.6" rx="1.3" fill="#ffc400"/></svg>
-    <div><b>ShmelPK Zapret</b><span>YouTube, Discord и Telegram без блокировок</span></div>
-  </div>
+  <div class="brand"><img src="icon.svg" alt="" width="40" height="40"><b lang="de">Lückenfuchs</b></div>
   <nav class="tabs" role="tablist">
     <button role="tab" data-tab="home" aria-selected="true">Главная</button>
-    <button role="tab" data-tab="settings">Настройки</button>
-    <button role="tab" data-tab="strategies">Подробности</button>
-    <button role="tab" data-tab="log">Журнал</button>
+    <button role="tab" data-tab="sites" aria-selected="false">Сайты</button>
+    <button role="tab" data-tab="games" aria-selected="false">Игры</button>
+    <button role="tab" data-tab="settings" aria-selected="false">Настройки</button>
+    <button role="tab" data-tab="about" aria-selected="false">Поддержка</button>
   </nav>
 </header>
 
@@ -32,18 +31,39 @@
 <main>
 <!-- Главная -->
 <section id="tab-home" class="tab">
-  <div class="hero">
-    <button id="power" class="power-btn" aria-pressed="false"><span id="power-label">Начать</span></button>
+  <div id="update-card" class="note" hidden>
+    <p><b>Вышла версия <span id="update-version"></span>.</b> Обход выключится на минуту и включится снова.</p>
+    <button id="update-install" class="btn small">Обновить</button>
+  </div>
+  <div id="game-card" class="note" hidden><p id="game-text"></p></div>
+
+  <div class="hero" id="hero">
+    <svg class="scene" viewBox="0 0 960 300" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+      <g class="sun"><circle cx="735" cy="118" r="44"/><g class="disc small-disc"><circle cx="735" cy="118" r="42.7"/><circle cx="735" cy="118" r="25.5"/><circle cx="735" cy="118" r="8.8"/><path d="M775.9 118.0L774.8 121.1L772.5 123.3L769.5 124.0L766.7 123.2L764.7 121.3L764.0 118.7L764.5 116.3L766.1 114.5L768.2 113.7L770.3 114.1L771.8 115.3L772.5 117.0L772.3 118.7L771.4 120.0L770.1 120.6L768.8 120.4L767.8 119.7L767.4 118.8L767.5 117.9L768.0 117.3L768.6 117.0L769.1 117.2M766.3 144.3L763.5 146.0L760.3 146.1L757.6 144.8L755.9 142.4L755.7 139.6L756.7 137.2L758.7 135.6L761.0 135.3L763.2 136.1L764.5 137.7L764.9 139.6L764.4 141.3L763.1 142.5L761.6 142.9L760.2 142.5L759.3 141.6L759.0 140.4L759.3 139.4L759.9 138.8L760.7 138.6L761.3 138.8L761.6 139.3M742.1 158.3L738.8 157.8L736.3 155.8L735.1 153.0L735.4 150.1L736.9 147.8L739.3 146.7L741.8 146.8L743.8 148.0L745.0 149.9L745.0 152.0L744.0 153.8L742.5 154.8L740.8 154.9L739.4 154.2L738.6 153.0L738.5 151.7L739.0 150.6L739.8 150.0L740.8 150.0L741.4 150.3L741.8 150.9L741.7 151.4M714.5 153.4L712.4 150.9L711.7 147.8L712.6 144.9L714.6 142.9L717.3 142.1L719.9 142.7L721.7 144.4L722.5 146.7L722.1 148.9L720.8 150.5L718.9 151.2L717.1 151.0L715.7 150.0L715.1 148.5L715.3 147.1L716.0 146.0L717.1 145.5L718.1 145.6L718.9 146.2L719.2 146.9L719.0 147.6L718.7 147.9M696.5 132.0L696.5 128.7L698.0 125.9L700.5 124.2L703.4 124.0L705.9 125.1L707.5 127.2L707.9 129.7L707.0 131.9L705.3 133.4L703.2 133.7L701.3 133.1L700.1 131.8L699.7 130.1L700.2 128.6L701.2 127.6L702.5 127.3L703.6 127.6L704.3 128.3L704.5 129.2L704.3 130.0L703.8 130.4L703.2 130.4M696.5 104.0L698.6 101.4L701.6 100.2L704.6 100.6L707.0 102.3L708.2 104.8L708.0 107.4L706.7 109.5L704.6 110.7L702.4 110.7L700.5 109.6L699.5 108.0L699.4 106.1L700.2 104.6L701.5 103.7L702.9 103.6L704.1 104.2L704.8 105.1L704.9 106.2L704.5 107.0L703.8 107.4L703.1 107.4L702.7 107.1M714.5 82.6L717.8 81.9L720.8 82.9L722.9 85.1L723.7 87.9L723.0 90.6L721.2 92.5L718.8 93.3L716.4 92.9L714.7 91.4L714.0 89.4L714.3 87.5L715.4 86.0L717.0 85.4L718.5 85.5L719.7 86.4L720.2 87.6L720.1 88.7L719.5 89.6L718.7 89.9L717.9 89.8L717.4 89.4L717.2 88.9M742.1 77.7L745.0 79.3L746.7 82.0L746.9 85.0L745.6 87.7L743.4 89.3L740.8 89.6L738.4 88.7L736.9 86.8L736.6 84.6L737.3 82.6L738.7 81.3L740.5 80.9L742.2 81.4L743.3 82.5L743.6 83.9L743.3 85.2L742.4 86.0L741.4 86.3L740.5 86.0L740.0 85.4L739.9 84.8L740.1 84.3M766.3 91.7L767.5 94.8L767.1 97.9L765.3 100.4L762.6 101.6L759.9 101.4L757.7 99.9L756.5 97.7L756.5 95.3L757.7 93.4L759.5 92.3L761.5 92.3L763.1 93.1L764.0 94.6L764.1 96.1L763.5 97.4L762.4 98.2L761.2 98.3L760.3 97.8L759.8 97.0L759.8 96.3L760.1 95.7L760.6 95.5M758.3 118.0L757.4 120.8L755.2 122.8L752.5 123.4L750.0 122.7L748.2 121.0L747.5 118.7L748.0 116.5L749.4 114.8L751.3 114.1L753.2 114.5L754.6 115.6L755.2 117.1L755.0 118.6L754.2 119.8L753.0 120.3L751.8 120.2L751.0 119.6L750.6 118.7L750.7 117.9L751.1 117.3L751.7 117.1L752.2 117.3M742.2 140.2L739.2 140.1L736.7 138.7L735.3 136.4L735.2 133.7L736.3 131.5L738.2 130.1L740.5 129.9L742.5 130.7L743.7 132.3L744.0 134.2L743.4 135.9L742.1 137.0L740.6 137.3L739.2 136.8L738.4 135.9L738.1 134.7L738.4 133.7L739.1 133.0L739.9 132.9L740.6 133.1L741.0 133.6L741.0 134.1M716.1 131.7L715.3 128.8L715.8 126.0L717.6 123.9L720.1 123.0L722.6 123.4L724.5 124.8L725.4 126.9L725.2 129.0L724.1 130.7L722.4 131.6L720.6 131.5L719.2 130.6L718.4 129.3L718.4 127.9L719.1 126.7L720.1 126.1L721.1 126.1L722.0 126.6L722.4 127.3L722.3 128.0L722.0 128.5L721.6 128.7M716.1 104.3L718.6 102.6L721.4 102.3L724.0 103.3L725.6 105.4L726.0 107.8L725.3 110.1L723.6 111.6L721.5 112.1L719.5 111.5L718.2 110.2L717.7 108.5L718.1 106.8L719.1 105.7L720.5 105.3L721.8 105.5L722.7 106.3L723.0 107.3L722.8 108.3L722.2 108.9L721.6 109.1L721.0 108.9L720.7 108.5M742.2 95.8L744.6 97.6L745.8 100.2L745.6 103.0L744.1 105.2L741.9 106.3L739.5 106.3L737.5 105.2L736.4 103.3L736.4 101.3L737.3 99.6L738.7 98.6L740.4 98.5L741.8 99.1L742.6 100.3L742.8 101.6L742.3 102.7L741.4 103.3L740.5 103.4L739.7 103.0L739.3 102.5L739.3 101.9L739.6 101.5"/></g><circle class="ring" cx="735" cy="118" r="54"/></g>
+      <path class="m1" d="M420 300 560 150l60 52 95-122 92 104 58-46 95 96v66z"/>
+      <path class="snow" d="m715 80-44 57 24-6 18 17 20-19 29 5z"/>
+      <path class="m2" d="M360 300c90-64 170-82 262-54 74 22 150 14 220-26 46-26 80-32 118-28v108z"/>
+      <!-- Рунический камень: ᚱᛁᚠ (ref), основа древнескандинавского слова «лис» -->
+      <g class="stone" transform="translate(-10 -27)"><path class="s0" d="M573 292c-6-50-8-96 12-124 12-16 40-18 53-2 20 26 24 74 20 126z"/>
+        <path class="s1" d="M587 288c-5-46-5-84 9-106 8-12 24-13 33-1 14 22 18 62 15 107"/>
+        <path class="rune" d="M606 192v23M606 192l11 6-11 7 11 10M612 224v22M606 255v24M606 265l12-9M606 274l12-9"/></g>
+      <path class="m3" d="M0 300v-12c150-26 300-4 450-10 180-8 330-42 510-30v52z"/>
+      <g class="trees"><path d="m806 252 11-34 11 34zM830 250l14-46 14 46zM862 249l10-30 10 30zM520 276l8-24 8 24zM540 277l10-32 10 32z"/></g>
+    </svg>
+    <svg class="braid" height="20" aria-hidden="true"><defs><pattern id="knot" width="36" height="20" patternUnits="userSpaceOnUse">
+      <path id="kb" d="M0 15C9 15 9 5 18 5S27 15 36 15"/><path class="halo" d="M0 5C9 5 9 15 18 15S27 5 36 5"/><path d="M0 5C9 5 9 15 18 15S27 5 36 5"/>
+      <path class="halo cut" d="M21 5.9C25.500 7.500 27 13 32 14.500"/><path d="M20 5.300C26 6.800 27 13.500 33 14.800"/></pattern></defs><rect width="100%" height="20" fill="url(#knot)"/></svg>
     <div class="hero-text">
-      <p class="status" id="status">Обход выключен</p>
-      <p class="muted" id="status-line"></p>
+      <h1 id="status">Обход выключен</h1>
+      <p id="status-line"></p>
       <div id="progress" hidden>
         <div class="bar" role="progressbar" aria-labelledby="status" id="bar"><div id="bar-fill"></div></div>
-        <p class="muted small" id="progress-count"></p>
+        <p class="small" id="progress-count"></p>
       </div>
       <div class="row">
-        <button id="detect" class="btn ghost small">Подобрать заново</button>
-        <button id="cancel" class="btn ghost small" hidden>Отменить подбор</button>
+        <button id="power" class="power" aria-pressed="false"><span id="power-label">Начать</span></button>
+        <button id="detect" class="link">Подобрать заново</button>
+        <button id="cancel" class="link" hidden>Отменить</button>
       </div>
     </div>
   </div>
@@ -54,7 +74,7 @@
     <div class="row"><button id="dns-on" class="btn">Включить шифрованный DNS</button></div>
   </div>
 
-  <div class="groups" id="groups"></div>
+  <ul class="rows" id="groups" hidden></ul>
 
   <div class="card tg">
     <div class="progress-head">
@@ -72,29 +92,122 @@
     </div>
     <p class="hint">Для Telegram Desktop нужен этот прокси: обход выше помогает только веб-версии. Звонки через прокси не идут.</p>
   </div>
+
+  <details class="plain">
+    <summary>Сайт или программа не открывается?</summary>
+    <ol>
+      <li>Нажмите рядом с сервисом «Другой способ» и перезапустите его.</li>
+      <li>Если сайта нет на главной, <button class="link" data-go="sites">проверьте его адрес</button>. Программа скажет, поможет ли обход.</li>
+      <li>Если сайт закрыт по IP, обход бессилен, нужен VPN.</li>
+      <li>Не разобрались? <button class="link" data-go="about">Напишите в поддержку</button>.</li>
+    </ol>
+  </details>
+</section>
+
+<!-- Сайты -->
+<section id="tab-sites" class="tab" hidden>
+  <h1>Сайты</h1>
+  <p class="lead">Обход действует только на сайты с этой страницы. Банки, Госуслуги и всё остальное работает напрямую.</p>
+
+  <div class="card">
+    <h2>Проверить сайт</h2>
+    <p class="muted">Введите адрес, и программа скажет, заблокирован ли сайт и что с этим делать.</p>
+    <form class="inline" id="test-form"><label class="sr" for="test-url">Адрес сайта</label><input type="text" id="test-url" placeholder="instagram.com" autocomplete="off" spellcheck="false"><button class="btn" id="test-btn">Проверить</button></form>
+    <div id="test-result" class="result" role="status" hidden></div>
+  </div>
+
+  <div class="card">
+    <h2>Популярные сервисы</h2>
+    <p class="muted">Включите те, которыми пользуетесь.</p>
+    <ul class="services" id="services"></ul>
+  </div>
+
+  <div class="duo">
+    <div class="card">
+      <h2>Открывать через обход</h2>
+      <p class="muted">Сайт заблокирован, и его нет среди сервисов? Добавьте адрес сюда.</p>
+      <form class="inline" data-list="bypass"><label class="sr" for="add-bypass">Адрес сайта</label><input type="text" id="add-bypass" placeholder="example.com" autocomplete="off" spellcheck="false"><button class="btn quiet">Добавить</button></form>
+      <ul class="tags" id="list-bypass"></ul>
+    </div>
+    <div class="card">
+      <h2>Никогда не трогать</h2>
+      <p class="muted">Сайт с обходом работает хуже? Добавьте его сюда, и он пойдёт напрямую.</p>
+      <form class="inline" data-list="exclude"><label class="sr" for="add-exclude">Адрес сайта</label><input type="text" id="add-exclude" placeholder="music.youtube.com" autocomplete="off" spellcheck="false"><button class="btn quiet">Добавить</button></form>
+      <ul class="tags" id="list-exclude"></ul>
+    </div>
+  </div>
+  <p class="hint">Адрес действует и на все поддомены: example.com включает и www.example.com. Можно вставить сразу несколько через пробел.</p>
+</section>
+
+<!-- Игры -->
+<section id="tab-games" class="tab" hidden>
+  <h1>Игры</h1>
+  <p class="lead">Если игра работает нормально, здесь ничего делать не нужно: обход действует только на сайты из вкладки «Сайты».</p>
+  <div class="card">
+    <h2>Когда добавлять игру</h2>
+    <ul class="signs">
+      <li>с включённым обходом вырос пинг</li>
+      <li>в игре пропал голосовой чат</li>
+      <li>игра не запускается или ругается античит</li>
+    </ul>
+    <h2 class="next">Как это сделать</h2>
+    <ol class="signs">
+      <li>Запустите игру и сверните её.</li>
+      <li>Нажмите «Выбрать из запущенных» и найдите игру в списке.</li>
+      <li>Выберите режим. Начните с «Не трогать голос и пинг», а если не помогло, поставьте «Выключать обход».</li>
+    </ol>
+    <p class="hint">Дальше всё само: программа заметит запуск игры за несколько секунд, а когда вы её закроете, вернёт обычный режим.</p>
+  </div>
+  <div class="card">
+    <h2>Добавить игру</h2>
+    <p class="muted">Игры нет в списке? Впишите имя её файла. Его видно в диспетчере задач на вкладке «Подробности».</p>
+    <div class="row"><button class="btn" id="apps-load">Выбрать из запущенных</button></div>
+    <ul class="picks" id="apps" hidden></ul>
+    <form class="inline" id="game-form"><label class="sr" for="game-exe">Имя файла игры</label><input type="text" id="game-exe" placeholder="cs2.exe" autocomplete="off" spellcheck="false"><button class="btn quiet">Добавить</button></form>
+  </div>
+  <div class="card">
+    <h2>Что делает каждый режим</h2>
+    <div class="scroll"><table class="results modes">
+      <thead><tr><th>Пока игра запущена</th><th>Не трогать голос и пинг</th><th>Выключать обход</th></tr></thead>
+      <tbody>
+        <tr><th>YouTube и сайты</th><td>Открываются</td><td>Не открываются</td></tr>
+        <tr><th>Чат Discord</th><td>Работает</td><td>Не работает</td></tr>
+        <tr><th>Голос в Discord</th><td>Может не работать</td><td>Может не работать</td></tr>
+        <tr><th>Голос и пинг в игре</th><td>Обход их не касается</td><td>Обход их не касается</td></tr>
+        <tr><th>Когда выбирать</th><td>Вырос пинг, пропал голос</td><td>Ругается античит или первый режим не помог</td></tr>
+      </tbody>
+    </table></div>
+    <p class="hint">Прокси для Telegram работает в обоих режимах. Если античит ругается даже с выключенным обходом, выйдите из программы и перезагрузите компьютер.</p>
+  </div>
+  <div class="card" id="games-card">
+    <h2>Мои игры</h2>
+    <ul class="rows flat" id="games"></ul>
+  </div>
 </section>
 
 <!-- Настройки -->
 <section id="tab-settings" class="tab" hidden>
+  <h1>Настройки</h1>
   <form id="settings">
     <div class="card">
-      <h3>Свои сайты</h3>
-      <label for="s-domains" class="muted">Добавьте адреса, которые тоже нужно открывать, по одному в строке</label>
-      <textarea id="s-domains" rows="4" placeholder="example.com"></textarea>
-      <p class="hint">YouTube, Discord, Telegram, WhatsApp, Signal, Instagram, Facebook, X, LinkedIn, RuTracker и Википедия уже в списке. Остальной трафик идёт без изменений.</p>
+      <h2>Программа</h2>
+      <label class="check"><input type="checkbox" id="s-autostart"><span>Запускать вместе с Windows<small>Обход включится сам.</small></span></label>
+      <label class="check"><input type="checkbox" id="s-heal"><span>Чинить обход автоматически<small>Если сервис перестал открываться, программа сама подберёт другой способ.</small></span></label>
+      <label class="check"><input type="checkbox" id="s-update"><span>Обновлять автоматически<small>Новая версия поставится, когда окно закрыто и игра не запущена.</small></span></label>
+      <div class="row"><button type="button" class="btn quiet" id="update-check">Проверить обновления</button><span class="muted">Сейчас <span id="version"></span></span></div>
+      <label for="s-theme" class="field">Оформление</label>
+      <select id="s-theme"><option value="">Как в Windows</option><option value="light">Светлое</option><option value="dark">Тёмное</option></select>
     </div>
     <div class="card">
-      <h3>Обход</h3>
-      <label class="check"><input type="checkbox" id="s-autostart"><span>Запускать вместе с Windows<small>Обход включится сам.</small></span></label>
-      <label class="check"><input type="checkbox" id="s-heal"><span>Чинить обход автоматически<small>Каждые 12 минут программа проверяет сайты и подбирает стратегию заново, если они перестали открываться.</small></span></label>
+      <h2>YouTube и Discord</h2>
       <label class="check"><input type="checkbox" id="s-voice"><span>Голосовые каналы Discord</span></label>
-      <label class="check"><input type="checkbox" id="s-quic"><span>Обход для QUIC<small>Ускоряет YouTube в Chrome. Выключите, если видео стало хуже.</small></span></label>
+      <label class="check"><input type="checkbox" id="s-quic"><span>Ускорять видео в Chrome<small>Обход для протокола QUIC. Выключите, если видео стало хуже.</small></span></label>
       <label for="s-video" class="field">Если видео YouTube зависают</label>
-      <select id="s-video"><option value="auto">Помогать, если нужно (рекомендуется)</option><option value="on">Помогать всегда, видео может грузиться медленнее</option><option value="off">Не вмешиваться</option></select>
+      <select id="s-video"><option value="auto">Помогать, если нужно</option><option value="on">Помогать всегда, видео может грузиться медленнее</option><option value="off">Не вмешиваться</option></select>
       <p class="hint" id="video-state"></p>
     </div>
     <div class="card">
-      <h3>Telegram</h3>
+      <h2>Telegram</h2>
       <label for="s-route" class="field">Как идти до Telegram</label>
       <select id="s-route"><option value="auto">Напрямую, а если закрыто, через Cloudflare</option><option value="direct">Только напрямую</option><option value="cloudflare">Только через Cloudflare</option></select>
       <p class="hint">Через Cloudflare соединение идёт по доменам автора tg-ws-proxy. Переписка зашифрована, но владелец домена может видеть ваш IP. Можно указать свой домен.</p>
@@ -106,15 +219,54 @@
     <div class="savebar"><button class="btn" type="submit">Сохранить</button><span id="saved" class="muted" role="status"></span></div>
   </form>
   <div class="card">
-    <h3>Шифрованный DNS</h3>
+    <h2>Шифрованный DNS</h2>
     <p class="muted" id="dns-state"></p>
-    <div class="row"><button id="dns-toggle" class="btn ghost small">Включить</button></div>
+    <div class="row"><button id="dns-toggle" class="btn quiet">Включить</button></div>
   </div>
-  <p class="muted small">Версия <span id="version"></span>, стратегии от <span id="catalog"></span>. Движок zapret2 (bol-van), драйвер WinDivert.</p>
+  <div class="card">
+    <h2>Для опытных</h2>
+    <div class="row"><button class="btn quiet" data-go="strategies">Стратегии и диагностика</button><button class="btn quiet" data-go="log">Журнал</button></div>
+  </div>
+</section>
+
+<!-- Поддержка -->
+<section id="tab-about" class="tab" hidden>
+  <div class="about">
+    <svg viewBox="0 0 220 240" aria-hidden="true">
+      <!-- Солнце по мотивам диска из Трундхольма, около 1400 г. до н. э. -->
+      <circle cx="110" cy="112" r="100" class="a-bg"/>
+      <g class="disc"><circle cx="110" cy="112" r="97.0"/><circle cx="110" cy="112" r="58.0"/><circle cx="110" cy="112" r="20.0"/><path d="M203.0 112.0L200.6 119.1L195.2 124.0L188.5 125.6L182.1 123.8L177.6 119.4L175.8 113.7L177.0 108.1L180.6 104.0L185.4 102.3L190.1 103.1L193.6 105.9L195.2 109.7L194.8 113.6L192.7 116.5L189.7 117.8L186.7 117.5L184.5 116.0L183.6 113.8L183.8 111.7L184.9 110.3L186.3 109.8L187.5 110.1M193.8 152.4L188.5 157.7L181.6 159.8L174.8 158.3L169.8 153.9L167.7 148.0L168.6 142.1L172.1 137.6L177.1 135.5L182.1 136.0L186.1 138.7L188.0 142.8L187.8 146.9L185.7 150.2L182.5 151.9L179.3 151.8L176.7 150.3L175.4 147.9L175.5 145.5L176.6 143.8L178.2 143.0L179.7 143.1L180.6 144.0M168.0 184.7L160.9 187.2L153.7 186.1L148.3 181.8L145.7 175.7L146.3 169.5L149.7 164.5L154.9 162.0L160.2 162.2L164.6 164.9L166.9 169.1L166.9 173.6L164.9 177.2L161.6 179.3L158.0 179.4L155.1 177.9L153.5 175.4L153.4 172.7L154.4 170.6L156.2 169.5L158.0 169.5L159.3 170.3L159.8 171.4M130.7 202.7L123.2 201.9L117.3 197.7L114.2 191.5L114.5 184.9L117.8 179.5L123.0 176.6L128.7 176.5L133.5 179.1L136.2 183.3L136.5 188.1L134.6 192.2L131.2 194.6L127.3 195.0L124.0 193.6L122.1 191.0L121.7 188.0L122.7 185.5L124.6 184.1L126.7 183.9L128.3 184.6L129.1 185.9L129.1 187.1M89.3 202.7L82.9 198.7L79.3 192.4L79.3 185.5L82.4 179.6L87.7 176.2L93.7 175.8L98.9 178.2L102.1 182.6L102.7 187.7L100.9 192.1L97.4 194.9L93.2 195.6L89.6 194.3L87.3 191.6L86.6 188.4L87.5 185.6L89.5 183.8L91.9 183.3L93.8 184.0L95.0 185.4L95.1 186.9L94.6 188.0M52.0 184.7L48.0 178.4L47.5 171.1L50.4 164.9L55.8 161.0L62.1 160.2L67.6 162.4L71.2 166.8L72.2 172.2L70.6 177.0L67.0 180.2L62.7 181.2L58.6 180.1L55.9 177.3L55.0 173.8L55.8 170.7L57.9 168.5L60.4 167.8L62.7 168.4L64.2 169.9L64.6 171.6L64.1 173.0L63.1 173.8M26.2 152.4L25.3 144.9L28.0 138.2L33.4 133.8L39.9 132.6L45.9 134.6L50.0 139.1L51.3 144.6L49.8 149.8L46.3 153.4L41.7 154.8L37.3 153.8L34.2 151.0L32.9 147.4L33.6 143.8L35.7 141.3L38.5 140.3L41.1 140.8L42.9 142.3L43.6 144.3L43.3 146.0L42.2 147.1L41.0 147.3M17.0 112.0L19.4 104.9L24.8 100.0L31.5 98.4L37.9 100.2L42.4 104.6L44.2 110.3L43.0 115.9L39.4 120.0L34.6 121.7L29.9 120.9L26.4 118.1L24.8 114.3L25.2 110.4L27.3 107.5L30.3 106.2L33.3 106.5L35.5 108.0L36.4 110.2L36.2 112.3L35.1 113.7L33.7 114.2L32.5 113.9M26.2 71.6L31.5 66.3L38.4 64.2L45.2 65.7L50.2 70.1L52.3 76.0L51.4 81.9L47.9 86.4L42.9 88.5L37.9 88.0L33.9 85.3L32.0 81.2L32.2 77.1L34.3 73.8L37.5 72.1L40.7 72.2L43.3 73.7L44.6 76.1L44.5 78.5L43.4 80.2L41.8 81.0L40.3 80.9L39.4 80.0M52.0 39.3L59.1 36.8L66.3 37.9L71.7 42.2L74.3 48.3L73.7 54.5L70.3 59.5L65.1 62.0L59.8 61.8L55.4 59.1L53.1 54.9L53.1 50.4L55.1 46.8L58.4 44.7L62.0 44.6L64.9 46.1L66.5 48.6L66.6 51.3L65.6 53.4L63.8 54.5L62.0 54.5L60.7 53.7L60.2 52.6M89.3 21.3L96.8 22.1L102.7 26.3L105.8 32.5L105.5 39.1L102.2 44.5L97.0 47.4L91.3 47.5L86.5 44.9L83.8 40.7L83.5 35.9L85.4 31.8L88.8 29.4L92.7 29.0L96.0 30.4L97.9 33.0L98.3 36.0L97.3 38.5L95.4 39.9L93.3 40.1L91.7 39.4L90.9 38.1L90.9 36.9M130.7 21.3L137.1 25.3L140.7 31.6L140.7 38.5L137.6 44.4L132.3 47.8L126.3 48.2L121.1 45.8L117.9 41.4L117.3 36.3L119.1 31.9L122.6 29.1L126.8 28.4L130.4 29.7L132.7 32.4L133.4 35.6L132.5 38.4L130.5 40.2L128.1 40.7L126.2 40.0L125.0 38.6L124.9 37.1L125.4 36.0M168.0 39.3L172.0 45.6L172.5 52.9L169.6 59.1L164.2 63.0L157.9 63.8L152.4 61.6L148.8 57.2L147.8 51.8L149.4 47.0L153.0 43.8L157.3 42.8L161.4 43.9L164.1 46.7L165.0 50.2L164.2 53.3L162.1 55.5L159.6 56.2L157.3 55.6L155.8 54.1L155.4 52.4L155.9 51.0L156.9 50.2M193.8 71.6L194.7 79.1L192.0 85.8L186.6 90.2L180.1 91.4L174.1 89.4L170.0 84.9L168.7 79.4L170.2 74.2L173.7 70.6L178.3 69.2L182.7 70.2L185.8 73.0L187.1 76.6L186.4 80.2L184.3 82.7L181.5 83.7L178.9 83.2L177.1 81.7L176.4 79.7L176.7 78.0L177.8 76.9L179.0 76.7M163.0 112.0L160.8 118.4L156.0 122.8L149.9 124.3L144.1 122.7L140.0 118.7L138.5 113.5L139.6 108.5L142.8 104.8L147.1 103.2L151.4 103.9L154.5 106.5L156.0 109.9L155.6 113.4L153.7 116.0L151.0 117.2L148.3 117.0L146.3 115.6L145.4 113.6L145.6 111.8L146.6 110.5L147.9 110.0L149.0 110.3M143.0 153.4L136.6 155.7L130.2 154.7L125.3 150.8L122.9 145.3L123.5 139.7L126.6 135.2L131.2 132.9L136.1 133.1L140.0 135.5L142.1 139.3L142.1 143.4L140.3 146.7L137.3 148.5L134.1 148.6L131.4 147.3L130.0 145.0L129.8 142.6L130.8 140.7L132.4 139.7L134.0 139.7L135.2 140.4L135.6 141.4M98.2 163.7L92.4 160.1L89.2 154.4L89.1 148.1L92.0 142.9L96.8 139.8L102.2 139.4L106.9 141.6L109.7 145.5L110.3 150.1L108.7 154.1L105.5 156.7L101.8 157.3L98.5 156.1L96.4 153.7L95.8 150.8L96.6 148.2L98.4 146.6L100.5 146.2L102.3 146.8L103.3 148.1L103.5 149.4L103.0 150.4M62.2 135.0L61.4 128.2L63.9 122.2L68.7 118.2L74.6 117.2L80.0 119.0L83.7 123.0L84.9 128.0L83.6 132.7L80.4 136.0L76.2 137.2L72.3 136.3L69.5 133.8L68.3 130.5L68.9 127.3L70.8 125.0L73.3 124.1L75.7 124.5L77.4 125.9L78.0 127.7L77.6 129.3L76.7 130.2L75.6 130.4M62.2 89.0L67.0 84.2L73.3 82.3L79.4 83.6L83.9 87.6L85.9 92.9L85.0 98.3L81.8 102.4L77.4 104.3L72.8 103.8L69.2 101.3L67.5 97.7L67.7 93.9L69.6 90.9L72.4 89.4L75.4 89.5L77.7 90.9L78.8 93.0L78.8 95.2L77.8 96.7L76.3 97.5L75.0 97.3L74.1 96.6M98.2 60.3L105.0 61.0L110.3 64.8L113.1 70.4L112.8 76.4L109.9 81.2L105.1 83.9L100.0 84.0L95.7 81.7L93.2 77.8L92.9 73.5L94.7 69.8L97.8 67.6L101.3 67.3L104.2 68.5L106.0 70.9L106.3 73.6L105.4 75.8L103.7 77.1L101.8 77.3L100.4 76.6L99.6 75.5L99.7 74.4M143.0 70.6L146.7 76.3L147.1 82.8L144.5 88.5L139.6 92.0L134.0 92.7L128.9 90.7L125.7 86.7L124.8 81.9L126.3 77.5L129.5 74.6L133.4 73.7L137.1 74.8L139.5 77.3L140.4 80.4L139.6 83.2L137.8 85.2L135.4 85.8L133.4 85.3L132.0 84.0L131.7 82.4L132.1 81.1L133.0 80.5"/></g>
+      <path d="M30 240c0-52 30-80 80-80s80 28 80 80z" class="a-knit"/>
+      <path d="M50 190q7.500-9 15 0t15 0 15 0 15 0 15 0 15 0 15 0 15 0" class="a-pat"/><path d="M50 190q7.500 9 15 0t15 0 15 0 15 0 15 0 15 0 15 0 15 0" class="a-pat"/>
+      <path d="M84 206v25M84 206l10 6-10 6 11 13M110 206v25M132 206v25M132 218l11-9M132 226l11-9" class="a-pat"/>
+      <path d="M92 140h36v24c0 10-36 10-36 0z" class="a-skin2"/>
+      <rect x="72" y="72" width="76" height="86" rx="36" class="a-skin"/>
+      <path d="M72 112c0 62 76 62 76 0-8 14-20 16-38 16s-30-2-38-16z" class="a-beard"/>
+      <path d="M102 131q8 6 16 0" class="a-line"/>
+      <circle cx="96" cy="107" r="3.6" class="a-eye"/><circle cx="124" cy="107" r="3.6" class="a-eye"/>
+      <path d="M66 90c0-62 88-62 88 0z" class="a-hat"/><rect x="62" y="82" width="96" height="16" rx="8" class="a-rim"/><circle cx="110" cy="38" r="10" class="a-rim"/>
+      <path d="M66 104c-10 0-10 26 0 26M154 104c10 0 10 26 0 26" class="a-phone"/><path d="M156 130c0 16-12 20-28 20" class="a-wire"/>
+    </svg>
+    <div>
+      <h1>Есть вопрос или идея?</h1>
+      <p class="lead">Напишите автору в Telegram. Если что-то не открывается, приложите журнал: так причина найдётся быстрее.</p>
+      <p class="handle">@panopticon88</p>
+      <div class="row"><button class="btn" id="support-open">Написать в Telegram</button><button class="btn quiet" id="support-copy">Скопировать имя</button><button class="btn quiet" id="support-log">Скопировать журнал</button></div>
+    </div>
+  </div>
+  <div class="card credits">
+    <h2>О программе</h2>
+    <p><b lang="de">Lückenfuchs</b> по-немецки «лис, который находит лазейку». В сказках лис всегда трикстер: стену он не ломает, а находит в ней щель.</p>
+    <p>На камне среди гор вырезано <b class="runes" aria-label="ref">ᚱᛁᚠ</b>, ref: основа древнескандинавского слова «лис».</p>
+    <p>Солнце нарисовано по мотивам бронзового диска из Трундхольма в Дании, ему около 3400 лет.</p>
+    <p><b>Идея и разработка:</b> panopticon88.</p>
+    <p class="muted">Внутри работают zapret2 (bol-van), WinDivert (basil00), стратегии Flowseal и шрифты Grenze Gotisch и Golos Text. Стратегии от <span id="catalog"></span>.</p>
+  </div>
 </section>
 
 <!-- Подробности -->
 <section id="tab-strategies" class="tab" hidden>
+  <button class="back" data-go="settings">← Настройки</button>
   <div class="card">
     <h3>Для тех, кто хочет разобраться</h3>
     <p class="muted">Здесь видно, как именно блокирует провайдер и какие стратегии проверены. Обычно менять ничего не нужно: всё делает автоподбор.</p>
@@ -131,6 +283,7 @@
 
 <!-- Журнал -->
 <section id="tab-log" class="tab" hidden>
+  <button class="back" data-go="settings">← Настройки</button>
   <div class="card">
     <div class="progress-head"><h3>Журнал</h3><button id="log-copy" class="btn small ghost">Скопировать</button></div>
     <pre id="log" class="log"></pre>

@@ -153,6 +153,9 @@ pub struct Detector<'a> {
     pub fixed: Vec<(Group, Strategy)>,
     /// Что работало до этого подбора: пробуется первым.
     pub prior: Vec<(Group, Strategy)>,
+    /// Ключи стратегий, которые пользователь забраковал: проверку они проходят,
+    /// но сама программа или сайт с ними не открывается.
+    pub rejected: Vec<(Group, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -390,12 +393,14 @@ impl<'a> Detector<'a> {
             };
             let phase = if gr.status == GroupStatus::Searching { Phase::Seeds } else { Phase::Done };
             let prior = self.prior.iter().filter(|(p, _)| p == g).map(|(_, s)| s.clone());
+            // Для Discord сначала то, что проверено на самой программе многими людьми.
+            let first = if *g == Group::Discord { generator::proven(self.catalog, *g) } else { vec![] };
             searches.push(Search {
                 group: *g,
                 targets: reachable,
                 phase,
-                queue: prior.chain(generator::seeds()).collect(),
-                keys: HashSet::new(),
+                queue: prior.chain(first).chain(generator::seeds()).collect(),
+                keys: self.rejected.iter().filter(|(r, _)| r == g).map(|(_, k)| k.clone()).collect(),
                 verify: None,
                 final_list: VecDeque::new(),
                 report: gr,
@@ -581,7 +586,7 @@ fn error_outcome(s: &Strategy, max: u32, e: String) -> CandidateOutcome {
     }
 }
 
-fn outcome(s: &Strategy, targets: &[Target], results: Vec<ProbeResult>) -> CandidateOutcome {
+pub fn outcome(s: &Strategy, targets: &[Target], results: Vec<ProbeResult>) -> CandidateOutcome {
     let max: u32 = targets.iter().map(|t| t.weight).sum();
     let score: u32 = targets.iter().filter(|t| results.iter().any(|r| r.target == t.id && r.ok)).map(|t| t.weight).sum();
     let ok_ms: Vec<u64> = results.iter().filter(|r| r.ok).map(|r| r.ms).collect();
@@ -605,10 +610,24 @@ async fn resolve_all(targets: &[Target]) -> HashMap<String, Vec<IpAddr>> {
     .collect()
 }
 
+/// Проверить до трёх адресов сразу. Успех, если открылись все, до которых есть соединение.
+async fn every_address(t: &Target, list: &[IpAddr], to: Timeouts) -> ProbeResult {
+    let all = join_all(list.iter().take(3).map(|ip| probe_ip(t, *ip, to))).await;
+    worst(all).unwrap_or_else(|| ProbeResult::failed(t, FailKind::Dns, "адрес не найден"))
+}
+
+fn worst(all: Vec<ProbeResult>) -> Option<ProbeResult> {
+    let bad = all.iter().find(|r| !r.ok && r.kind != FailKind::Tcp);
+    bad.or_else(|| all.iter().filter(|r| r.ok).max_by_key(|r| r.ms)).or(all.first()).cloned()
+}
+
 async fn measure(targets: &[Target], ips: &HashMap<String, Vec<IpAddr>>, to: Timeouts) -> Vec<ProbeResult> {
     join_all(targets.iter().map(|t| {
         let list = ips.get(&t.host).cloned().unwrap_or_default();
         async move {
+            if t.every && list.len() > 1 {
+                return every_address(t, &list, to).await;
+            }
             let mut last = None;
             // До двух адресов: один узел CDN может быть недоступен сам по себе.
             for ip in list.iter().take(2) {
@@ -657,6 +676,32 @@ mod tests {
             final_list: VecDeque::new(),
             report: GroupReport { group: Some(Group::Discord), ..Default::default() },
         }
+    }
+
+    #[test]
+    fn worst_address_decides() {
+        let t = Target { every: true, ..crate::probe::default_targets()[3].clone() };
+        let ok = ProbeResult { ok: true, kind: FailKind::None, ..ProbeResult::failed(&t, FailKind::None, "") };
+        let (tcp, stall) = (ProbeResult::failed(&t, FailKind::Tcp, ""), ProbeResult::failed(&t, FailKind::Stall, ""));
+        assert!(!worst(vec![ok.clone(), stall]).unwrap().ok);
+        assert!(worst(vec![tcp.clone(), ok]).unwrap().ok, "один закрытый по IP адрес обходом не лечится");
+        assert!(!worst(vec![tcp]).unwrap().ok);
+        assert!(worst(vec![]).is_none());
+    }
+
+    #[test]
+    fn rejected_strategy_is_not_offered_again() {
+        let c = Catalog::embedded();
+        let mut s = search();
+        let bad = generator::seeds()[0].key();
+        s.keys.insert(bad.clone());
+        let mut n = 0;
+        while let Some(Pick::New(x)) = s.next(&c) {
+            assert_ne!(x.key(), bad);
+            s.on_new(o(&x.id, 0, 5));
+            n += 1;
+        }
+        assert!(n > 20);
     }
 
     #[test]
@@ -772,6 +817,7 @@ mod tests {
             groups: vec![Group::Youtube, Group::Discord],
             fixed: vec![(Group::Telegram, st("tg"))],
             prior: vec![],
+            rejected: vec![],
         };
         let mut e = FakeEngine { started: vec![] };
         let mut a = search();
