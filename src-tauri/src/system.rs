@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use zcore::autodetect::Report;
 use zcore::catalog::Strategy;
-use zcore::lists::Group;
+use zcore::lists::{covers, Group, Service, SERVICES};
 use zcore::probe::DnsProvider;
 use zcore::tgproxy::Route;
 
@@ -38,6 +38,23 @@ fn default_true() -> bool {
     true
 }
 
+/// Что делать с обходом, пока запущена программа.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameMode {
+    /// Не трогать голосовой трафик: сайты и чат Discord работают.
+    Gentle,
+    /// Остановить обход полностью.
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Game {
+    /// Имя файла программы, например cs2.exe.
+    pub exe: String,
+    pub mode: GameMode,
+}
+
 /// Помощь зависающим видео YouTube (режим YouTube WS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,6 +72,8 @@ pub struct Settings {
     /// Подобранная стратегия для каждой группы. Нет записи — обход группе не нужен
     /// или не нашёлся.
     pub strategies: BTreeMap<Group, Strategy>,
+    /// Ключи стратегий, с которыми по словам пользователя не открывается.
+    pub rejected: BTreeMap<Group, Vec<String>>,
     /// Включать обход при запуске программы.
     pub enabled: bool,
     pub autostart: bool,
@@ -74,6 +93,13 @@ pub struct Settings {
     pub video_mode: VideoMode,
     /// Дополнительные домены пользователя (группа «Сайты»).
     pub custom_domains: Vec<String>,
+    /// Сайты, которые обход не трогает никогда.
+    pub exclude: Vec<String>,
+    /// Сервисы, которые пользователь включил или выключил сам.
+    pub services: BTreeMap<String, bool>,
+    /// Программы, на время работы которых обход ослабляется или останавливается.
+    pub games: Vec<Game>,
+    pub auto_update: bool,
     /// Прежние настройки DNS сетевых адаптеров (JSON от PowerShell).
     /// Есть значение — защищённый DNS включён программой.
     pub dns_backup: Option<String>,
@@ -83,6 +109,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             strategies: BTreeMap::new(),
+            rejected: BTreeMap::new(),
             enabled: false,
             autostart: false,
             quic: true,
@@ -95,6 +122,10 @@ impl Default for Settings {
             tg_cf_domain: String::new(),
             video_mode: VideoMode::Auto,
             custom_domains: vec![],
+            exclude: vec![],
+            services: BTreeMap::new(),
+            games: vec![],
+            auto_update: true,
             dns_backup: None,
         }
     }
@@ -121,15 +152,45 @@ impl Settings {
     pub fn write_lists(&self) -> Result<(), String> {
         fs::create_dir_all(lists_dir()).map_err(|e| e.to_string())?;
         for g in Group::ALL {
-            let extra = match g {
+            let list = match g {
+                Group::Other => self.sites(),
                 // Сети Cloudflare тоже замедляют: запасному маршруту Telegram нужен обход.
-                Group::Telegram if self.tg_route != Route::Direct => zcore::tgproxy::cf_domains(&self.tg_cf_domain),
-                Group::Other => self.custom_domains.clone(),
-                _ => vec![],
+                Group::Telegram => {
+                    let cf = if self.tg_route != Route::Direct { zcore::tgproxy::cf_domains(&self.tg_cf_domain) } else { vec![] };
+                    let web = if self.on(g) { g.domains() } else { &[] };
+                    web.iter().map(|d| d.to_string()).chain(cf).collect()
+                }
+                _ if !self.on(g) => vec![],
+                _ => g.domains().iter().map(|d| d.to_string()).collect(),
             };
-            fs::write(lists_dir().join(g.list_file()), zcore::lists::compose(g, &extra)).map_err(|e| e.to_string())?;
+            fs::write(lists_dir().join(g.list_file()), zcore::lists::compose(list.iter().map(String::as_str))).map_err(|e| e.to_string())?;
         }
-        Ok(())
+        fs::write(lists_dir().join("exclude.txt"), zcore::lists::compose(self.exclude.iter().map(String::as_str))).map_err(|e| e.to_string())
+    }
+
+    pub fn service_on(&self, s: &Service) -> bool {
+        self.services.get(s.id).copied().unwrap_or(s.default_on)
+    }
+
+    /// Включена ли группа. «Сайты» включены, пока в них есть хоть один домен.
+    pub fn on(&self, g: Group) -> bool {
+        match g {
+            Group::Other => !self.sites().is_empty(),
+            _ => SERVICES.iter().filter(|s| s.group == g).any(|s| self.service_on(s)),
+        }
+    }
+
+    /// Домены группы «Сайты»: включённые сервисы и сайты пользователя.
+    pub fn sites(&self) -> Vec<String> {
+        let on = SERVICES.iter().filter(|s| s.group == Group::Other && self.service_on(s));
+        on.flat_map(|s| s.domains).map(|d| d.to_string()).chain(self.custom_domains.iter().cloned()).collect()
+    }
+
+    /// Все домены, к которым сейчас применяется обход.
+    pub fn covered(&self, host: &str) -> bool {
+        let fixed = [Group::Youtube, Group::Discord, Group::Telegram].into_iter().filter(|g| self.on(*g));
+        let all: Vec<String> = fixed.flat_map(|g| g.domains()).map(|d| d.to_string()).chain(self.sites()).collect();
+        covers(&all, host) && !covers(&self.exclude, host)
     }
 
     /// Секрет Telegram-прокси; создаётся при первом обращении.
@@ -226,7 +287,7 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>ShmelPK Zapret: обход блокировок при входе в Windows</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Lückenfuchs: обход блокировок при входе в Windows</Description></RegistrationInfo>
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT10S</Delay></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
