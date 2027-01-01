@@ -37,18 +37,25 @@ pub struct Target {
     /// Сохранить начало тела ответа (нужно, чтобы узнать видеосервер YouTube).
     #[serde(default)]
     pub capture: bool,
+    /// Должны открыться все адреса имени (до трёх), а не любой из них: программа сама
+    /// выбирает адрес, и удачный ответ с соседнего ей не поможет.
+    #[serde(default)]
+    pub every: bool,
 }
 
 impl Target {
     fn new(id: &str, group: Group, host: &str, path: &str, min_bytes: usize, weight: u32) -> Self {
-        Target { id: id.into(), group, host: host.into(), path: path.into(), min_bytes, weight, ws: false, capture: false }
+        Target { id: id.into(), group, host: host.into(), path: path.into(), min_bytes, weight, ws: false, capture: false, every: false }
     }
 }
 
-/// Цели проверки. `custom` — домены пользователя: первые три тоже участвуют в подборе.
-pub fn targets_with(custom: &[String]) -> Vec<Target> {
+/// Цели проверки. `sites` — всё, что входит в группу «Сайты» (включённые сервисы и свои
+/// сайты), `custom` — только свои: первые три тоже участвуют в подборе.
+pub fn targets_with(sites: &[String], custom: &[String]) -> Vec<Target> {
     let mut v = default_targets();
-    for d in custom.iter().filter(|d| !Group::Other.domains().contains(&d.as_str())).take(3) {
+    v.retain(|t| t.group != Group::Other || crate::lists::covers(sites, &t.host));
+    let known: Vec<String> = v.iter().map(|t| t.host.clone()).collect();
+    for d in custom.iter().filter(|d| !known.contains(d)).take(3) {
         v.push(Target::new(&format!("my-{d}"), Group::Other, d, "/", 32 * 1024, 1));
     }
     v
@@ -61,6 +68,10 @@ pub fn default_targets() -> Vec<Target> {
         Target::new("yt-img", Youtube, "i.ytimg.com", "/vi/dQw4w9WgXcQ/hqdefault.jpg", 20 * 1024, 2),
         Target::new("yt-video", Youtube, "redirector.googlevideo.com", "/report_mapping?di=no", 1, 2),
         Target::new("dc-main", Discord, "discord.com", "/", 48 * 1024, 3),
+        // То, что открывает сама программа Discord: обновление, загрузки и страница /app.
+        Target::new("dc-app", Discord, "discord.com", "/app", 32 * 1024, 3),
+        Target::new("dc-updates", Discord, "updates.discord.com", "/", 1, 3),
+        Target::new("dc-dl", Discord, "stable.dl2.discordapp.net", "/", 1, 1),
         Target::new("dc-gateway", Discord, "gateway.discord.gg", "/", 1, 2),
         Target::new("dc-cdn", Discord, "cdn.discordapp.com", "/", 1, 1),
         Target::new("dc-media", Discord, "media.discordapp.net", "/", 1, 1),
@@ -77,6 +88,7 @@ pub fn default_targets() -> Vec<Target> {
     for t in v.iter_mut() {
         t.ws = t.host.starts_with("kws");
         t.capture = t.id == "yt-video";
+        t.every = matches!(t.id.as_str(), "dc-app" | "dc-updates" | "dc-gateway");
     }
     v
 }
@@ -460,6 +472,85 @@ pub async fn dns_check(host: &str) -> DnsCheck {
     DnsCheck { host: host.into(), system, secure, suspicious }
 }
 
+/// Что происходит с сайтом, простыми словами.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteVerdict {
+    Opens,
+    /// Открывается, но сам сайт отвечает отказом (403, 451): часто так закрываются от России.
+    Refuses,
+    /// Блокировка по имени: обход может помочь.
+    Blocked,
+    /// Нет соединения с адресом: нужен VPN или сайт не работает.
+    ByIp,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteCheck {
+    pub host: String,
+    pub verdict: SiteVerdict,
+    /// Системный DNS выдаёт неверный адрес.
+    pub dns_spoofed: bool,
+    pub detail: String,
+}
+
+pub fn site_verdict(r: &ProbeResult) -> SiteVerdict {
+    match (r.ok, r.status, r.kind) {
+        (true, Some(403 | 451), _) => SiteVerdict::Refuses,
+        (true, ..) => SiteVerdict::Opens,
+        (_, _, FailKind::Dns) => SiteVerdict::NotFound,
+        (_, _, FailKind::Tcp) => SiteVerdict::ByIp,
+        _ => SiteVerdict::Blocked,
+    }
+}
+
+/// Хост из заголовка Location, если ответ — перенаправление.
+fn redirect(r: &ProbeResult) -> Option<(String, String)> {
+    if !matches!(r.status, Some(301 | 302 | 303 | 307 | 308)) {
+        return None;
+    }
+    let head = r.body.as_deref()?.split("\r\n\r\n").next()?;
+    let line = head.lines().find(|l| l.to_ascii_lowercase().starts_with("location:"))?;
+    let url = line[9..].trim();
+    let rest = url.strip_prefix("https://")?;
+    let host = crate::lists::normalize(rest)?;
+    let path = rest.find('/').map_or("/", |p| &rest[p..]);
+    path.bytes().all(|b| b.is_ascii_graphic()).then(|| (host, path.to_string()))
+}
+
+/// Проверить сайт с этого компьютера, как он открывается прямо сейчас.
+pub async fn check_site(host: &str) -> SiteCheck {
+    let dns = dns_check(host).await;
+    let (mut h, mut path, mut ips) = (host.to_string(), "/".to_string(), dns.secure);
+    let mut last = None;
+    for _ in 0..3 {
+        let mut t = Target::new("site", Group::Other, &h, &path, 64 * 1024, 1);
+        t.capture = true;
+        let mut r = ProbeResult::failed(&t, FailKind::Dns, "адрес не найден");
+        for ip in ips.iter().take(2) {
+            r = probe_ip(&t, *ip, Timeouts::default()).await;
+            if r.kind != FailKind::Tcp {
+                break;
+            }
+        }
+        let next = redirect(&r);
+        last = Some(r);
+        let Some((nh, np)) = next else { break };
+        if nh != h {
+            ips = resolve(&nh).await;
+        }
+        (h, path) = (nh, np);
+    }
+    let r = last.expect("хотя бы одна проверка была");
+    SiteCheck {
+        host: host.into(),
+        verdict: site_verdict(&r),
+        dns_spoofed: dns.suspicious,
+        detail: r.error.unwrap_or_else(|| format!("ответ {}", r.status.unwrap_or(0))),
+    }
+}
+
 /// Скачать небольшой текстовый файл по HTTPS. None — не вышло.
 pub async fn https_text(host: &str, path: &str) -> Option<String> {
     let mut t = Target::new("text", Group::Other, host, path, 64 * 1024, 1);
@@ -519,9 +610,22 @@ mod tests {
     }
 
     #[test]
+    fn site_verdicts_and_redirects() {
+        let t = &default_targets()[0];
+        let f = |k| site_verdict(&ProbeResult::failed(t, k, ""));
+        assert_eq!(f(FailKind::Tcp), SiteVerdict::ByIp);
+        assert_eq!(f(FailKind::Stall), SiteVerdict::Blocked);
+        let mut r = ProbeResult { ok: true, status: Some(301), body: Some("HTTP/1.1 301 M\r\nLocation: https://www.a.ru/x?y\r\n\r\n".into()), ..ProbeResult::failed(t, FailKind::None, "") };
+        assert_eq!(redirect(&r), Some(("www.a.ru".into(), "/x?y".into())));
+        r.status = Some(451);
+        assert_eq!((redirect(&r), site_verdict(&r)), (None, SiteVerdict::Refuses));
+    }
+
+    #[test]
     fn custom_domains_become_targets() {
         let c: Vec<String> = ["x.com", "a.ru", "b.ru", "c.ru", "d.ru"].map(String::from).to_vec();
-        let t = targets_with(&c);
+        let t = targets_with(&c, &c);
+        assert!(t.iter().any(|t| t.id == "other-x") && !t.iter().any(|t| t.id == "other-rt"), "выключенный сервис не проверяется");
         assert_eq!(t.iter().filter(|t| t.id.starts_with("my-")).count(), 3);
         assert!(!t.iter().any(|t| t.id == "my-x.com"));
     }
@@ -600,7 +704,7 @@ mod tests {
         for g in Group::ALL {
             assert!(t.iter().any(|x| x.group == g), "нет целей для {g:?}");
         }
-        assert!(t.iter().all(|x| crate::lists::group_contains(x.group, &x.host)), "каждая цель должна попадать в список своей группы");
+        assert!(t.iter().all(|x| crate::lists::SERVICES.iter().any(|s| s.group == x.group && s.domains.iter().any(|d| x.host.ends_with(d)))), "каждая цель должна попадать в список своей группы");
         let node = youtube_node_target("62.0.0.0/16 => sn-4g5e6nze (moscow)\n").unwrap();
         assert_eq!(node.host, "rr1---sn-4g5e6nze.googlevideo.com");
         // Живой пример: так этот кластер «Ростелекома» называется в адресах видео.
