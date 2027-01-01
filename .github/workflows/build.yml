@@ -26,6 +26,7 @@ jobs:
           W=zb/zapret-winws
           cp "$W/winws2.exe" "$W/cygwin1.dll" "$W/WinDivert.dll" "$W/WinDivert64.sys" engine/
           cp -r "$W/lua" "$W/files" "$W/windivert.filter" engine/
+          cp -r engine-extra/. engine/
           cp LICENSES.md engine/
           ls -R engine
 
