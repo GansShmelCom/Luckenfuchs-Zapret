@@ -8,17 +8,17 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use system::Settings;
+use system::{Settings, VideoMode};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::Mutex;
 use zcore::args::{build_args, BuildOptions, EnginePaths};
-use zcore::autodetect::{Detector, Engine, GroupReport, GroupStatus, Progress, Report};
+use zcore::autodetect::{degraded, Detector, Engine, GroupReport, GroupStatus, Progress, Report};
 use zcore::catalog::{Catalog, Strategy};
 use zcore::lists::Group;
-use zcore::probe::{default_targets, Timeouts};
-use zcore::tgproxy::TgProxy;
+use zcore::probe::{targets_with, ProbeResult, Timeouts};
+use zcore::tgproxy::{Route, TgProxy};
 
 /// Полный подбор: до 10 минут.
 const DETECT_BUDGET: Duration = Duration::from_secs(10 * 60);
@@ -42,6 +42,10 @@ struct AppState {
     detecting: AtomicBool,
     cancel: Arc<AtomicBool>,
     tg: Mutex<Option<TgProxy>>,
+    /// Итог последней проверки маршрутов Telegram: (напрямую, через Cloudflare).
+    tg_routes: std::sync::Mutex<Option<(bool, bool)>>,
+    /// Метки времени TCP уже разрешены в этом запуске.
+    timestamps: AtomicBool,
 }
 
 impl AppState {
@@ -69,6 +73,14 @@ struct TgView {
     enabled: bool,
     link: String,
     port: u16,
+    /// Сколько соединений Telegram открыто сейчас и было всего.
+    active: u32,
+    total: u32,
+    down: u64,
+    via_cf: bool,
+    /// Проверка маршрутов: None — ещё не проверяли.
+    direct_ok: Option<bool>,
+    cf_ok: Option<bool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -80,14 +92,35 @@ struct StateView {
     tg: TgView,
     dns_spoofed: bool,
     dns_secure: bool,
+    dns_title: Option<&'static str>,
+    video_mode_on: bool,
     has_report: bool,
     catalog_updated: String,
     setup_error: Option<String>,
     version: String,
 }
 
-fn opts(s: &Settings) -> BuildOptions {
-    BuildOptions { quic: s.quic, discord_voice: s.discord_voice, testing: false }
+fn opts(s: &Settings, video: bool) -> BuildOptions {
+    BuildOptions { quic: s.quic, discord_voice: s.discord_voice, youtube_ws: video, testing: false }
+}
+
+/// Результаты целей текущей стратегии группы из последнего отчёта.
+fn known_results<'a>(rep: Option<&'a Report>, s: &Settings, g: Group) -> Option<&'a [ProbeResult]> {
+    let cur = s.strategies.get(&g)?;
+    rep?.group(g)?.tried.iter().find(|o| o.strategy.key() == cur.key()).map(|o| o.results.as_slice())
+}
+
+/// Нужен ли отдельный режим для видеосерверов YouTube. «Авто»: нужен, если подобранная
+/// стратегия не открыла видеосервер или мы не смогли его проверить.
+fn video_mode(s: &Settings, rep: Option<&Report>) -> bool {
+    match s.video_mode {
+        VideoMode::On => s.strategies.contains_key(&Group::Youtube),
+        VideoMode::Off => false,
+        VideoMode::Auto => {
+            s.strategies.contains_key(&Group::Youtube)
+                && !known_results(rep, s, Group::Youtube).is_some_and(|r| r.iter().any(|r| r.target == "yt-node" && r.ok))
+        }
+    }
 }
 
 async fn view(app: &AppHandle, st: &AppState) -> StateView {
@@ -115,15 +148,27 @@ async fn view(app: &AppHandle, st: &AppState) -> StateView {
             }
         })
         .collect();
-    let tg_running = st.tg.lock().await.is_some();
+    let tg_stats = st.tg.lock().await.as_ref().map(|p| p.stats.clone());
+    let tg_running = tg_stats.is_some();
+    let tg_stats = tg_stats.unwrap_or_default();
+    let routes = *st.tg_routes.lock().unwrap();
     let link = zcore::tgproxy::link(settings.tg_port, &settings.tg_secret());
     StateView {
         running,
         detecting: st.detecting.load(Ordering::Relaxed),
         groups,
-        tg: TgView { running: tg_running, enabled: settings.telegram_proxy, link, port: settings.tg_port },
+        tg: TgView { running: tg_running, enabled: settings.telegram_proxy, link, port: settings.tg_port,
+            active: tg_stats.active.load(Ordering::Relaxed),
+            total: tg_stats.total.load(Ordering::Relaxed),
+            down: tg_stats.down.load(Ordering::Relaxed),
+            via_cf: tg_stats.via_cf.load(Ordering::Relaxed),
+            direct_ok: routes.map(|r| r.0),
+            cf_ok: routes.map(|r| r.1),
+        },
         dns_spoofed: report.as_ref().map(|r| r.dns_spoofed).unwrap_or(false),
         dns_secure: settings.dns_backup.is_some(),
+        dns_title: settings.dns_backup.as_deref().map(system::dns_provider_title),
+        video_mode_on: video_mode(&settings, report.as_ref()),
         has_report: report.is_some(),
         settings,
         catalog_updated: st.catalog.updated.clone(),
@@ -135,7 +180,7 @@ async fn view(app: &AppHandle, st: &AppState) -> StateView {
 async fn notify(app: &AppHandle) {
     let st = app.state::<AppState>();
     let v = view(app, &st).await;
-    update_tray(app, v.running);
+    update_tray(app, v.running, v.tg.running);
     let _ = app.emit("state", v);
 }
 
@@ -154,7 +199,9 @@ async fn start_engine(app: &AppHandle) -> Result<(), String> {
         return Err("Сначала подберите стратегии: кнопка «Подобрать автоматически».".into());
     }
     settings.write_lists()?;
-    let args = build_args(&st.paths, &profiles(&settings), &opts(&settings));
+    allow_timestamps(&st).await;
+    let video = video_mode(&settings, st.report.lock().await.as_ref());
+    let args = build_args(&st.paths, &profiles(&settings), &opts(&settings, video));
     let mut eng = st.engine.lock().await;
     let own = eng.pid();
     let foreign = engine::foreign_instances(own);
@@ -162,6 +209,17 @@ async fn start_engine(app: &AppHandle) -> Result<(), String> {
         return Err(foreign_msg(&foreign));
     }
     eng.start(args).await
+}
+
+async fn allow_timestamps(st: &AppState) {
+    if st.timestamps.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    match tauri::async_runtime::spawn_blocking(system::enable_tcp_timestamps).await {
+        Ok(Ok(())) => st.log("> в Windows разрешены метки времени TCP: они нужны части стратегий"),
+        Ok(Err(e)) => st.log(format!("> метки времени TCP включить не удалось ({e}), часть стратегий не подействует")),
+        Err(_) => {}
+    }
 }
 
 fn foreign_msg(f: &[(String, u32)]) -> String {
@@ -238,19 +296,34 @@ async fn select_strategy(app: AppHandle, st: State<'_, AppState>, group: Group, 
     r
 }
 
-#[tauri::command]
-async fn save_settings(
-    app: AppHandle,
-    st: State<'_, AppState>,
+/// То, что приходит из формы настроек.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsForm {
     autostart: bool,
     quic: bool,
     discord_voice: bool,
     self_heal: bool,
+    video_mode: VideoMode,
     custom_domains: String,
-) -> Result<Vec<String>, String> {
+    tg_route: Route,
+    tg_cf_domain: String,
+    tg_port: u16,
+}
+
+#[tauri::command]
+async fn save_settings(app: AppHandle, st: State<'_, AppState>, form: SettingsForm) -> Result<Vec<String>, String> {
     if st.detecting.load(Ordering::SeqCst) {
         return Err(BUSY.into());
     }
+    let SettingsForm { autostart, quic, discord_voice, self_heal, video_mode, custom_domains, tg_route, tg_cf_domain, tg_port } = form;
+    if tg_port < 1024 {
+        return Err("Порт прокси: число от 1024 до 65535.".into());
+    }
+    let tg_cf_domain = match tg_cf_domain.trim() {
+        "" => String::new(),
+        d => zcore::lists::normalize(d).ok_or("Домен Cloudflare записан неверно. Пример: example.com")?,
+    };
     let mut rejected = Vec::new();
     let mut domains = Vec::new();
     for line in custom_domains.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -261,8 +334,14 @@ async fn save_settings(
         }
     }
     let autostart_changed;
+    let tg_changed;
     {
         let mut s = st.settings.lock().await;
+        tg_changed = (s.tg_route, &s.tg_cf_domain, s.tg_port) != (tg_route, &tg_cf_domain, tg_port);
+        s.tg_route = tg_route;
+        s.tg_cf_domain = tg_cf_domain;
+        s.tg_port = tg_port;
+        s.video_mode = video_mode;
         autostart_changed = s.autostart != autostart;
         s.autostart = autostart;
         s.quic = quic;
@@ -281,31 +360,43 @@ async fn save_settings(
             return Err(e);
         }
     }
-    if st.engine.lock().await.is_running() {
-        start_engine(&app).await?; // перезапуск с новыми списками и опциями
+    let was_on = st.engine.lock().await.is_running();
+    let mut r = if was_on { start_engine(&app).await } else { Ok(()) }; // новые списки и опции
+    if tg_changed {
+        *st.tg_routes.lock().unwrap() = None;
+        let old = st.tg.lock().await.take();
+        if let Some(p) = old {
+            p.stop();
+            drop(p);
+            tokio::time::sleep(Duration::from_millis(200)).await; // порт освобождается не мгновенно
+            r = r.and(tg_start(&st).await);
+        }
     }
     notify(&app).await;
-    Ok(rejected)
+    r.map(|_| rejected)
 }
 
 fn detector<'a>(st: &'a AppState, settings: &Settings, groups: Vec<Group>, budget: Duration) -> Detector<'a> {
     let fixed = settings.strategies.iter().filter(|(g, _)| !groups.contains(g)).map(|(g, s)| (*g, s.clone())).collect();
     Detector {
         catalog: &st.catalog,
-        targets: default_targets(),
+        targets: targets_with(&settings.custom_domains),
         paths: st.paths.clone(),
-        opts: opts(settings),
+        opts: opts(settings, false),
         timeouts: Timeouts::default(),
         cancel: st.cancel.clone(),
         budget,
         groups,
         fixed,
+        prior: settings.strategies.iter().map(|(g, s)| (*g, s.clone())).collect(),
     }
 }
 
 /// Записать итог подбора групп в настройки: лучшая стратегия — в работу,
 /// «не нужен», «недоступно» и «не нашлось» — профиль группы убирается.
-async fn apply_report(st: &AppState, groups: &[GroupReport]) {
+/// При самовосстановлении (`keep_failed`) прежняя стратегия остаётся, даже если лучшей
+/// не нашлось: иначе группа выпала бы из следующих проверок навсегда.
+async fn apply_report(st: &AppState, groups: &[GroupReport], keep_failed: bool) {
     let mut s = st.settings.lock().await;
     for gr in groups {
         let Some(g) = gr.group else { continue };
@@ -313,6 +404,7 @@ async fn apply_report(st: &AppState, groups: &[GroupReport]) {
             (Some(best), GroupStatus::Found | GroupStatus::Partial) => {
                 s.strategies.insert(g, best.clone());
             }
+            (_, GroupStatus::Failed | GroupStatus::Unreachable) if keep_failed => {}
             (_, GroupStatus::NotNeeded | GroupStatus::Unreachable | GroupStatus::Failed) => {
                 s.strategies.remove(&g);
             }
@@ -349,6 +441,7 @@ async fn autodetect(app: AppHandle, st: State<'_, AppState>) -> Result<(), Strin
         let st = app2.state::<AppState>();
         st.log("> подбор стратегий для всех групп");
         let det = detector(&st, &settings, Group::ALL.to_vec(), DETECT_BUDGET);
+        allow_timestamps(&st).await;
         let report = {
             let mut eng = st.engine.lock().await;
             let emitter = app2.clone();
@@ -363,7 +456,7 @@ async fn autodetect(app: AppHandle, st: State<'_, AppState>) -> Result<(), Strin
             st.log("> подбор отменён, возвращаю прежние настройки");
         } else {
             if !report.no_network {
-                apply_report(&st, &report.groups).await;
+                apply_report(&st, &report.groups, false).await;
             }
             let _ = system::save_report(&report);
             st.log(format!("> подбор завершён за {} с, запусков движка: {}", report.seconds, report.runs));
@@ -411,14 +504,14 @@ async fn tg_start(st: &AppState) -> Result<(), String> {
     if tg.is_some() {
         return Ok(());
     }
-    let (port, secret) = {
+    let (port, secret, route, cf) = {
         let mut s = st.settings.lock().await;
         let secret = s.tg_secret();
         let _ = s.save();
-        (s.tg_port, secret)
+        (s.tg_port, secret, s.tg_route, s.tg_cf_domain.clone())
     };
     let log = st.log.clone();
-    let p = TgProxy::start(port, secret, Arc::new(move |l: String| engine::push(&log, l))).await?;
+    let p = TgProxy::start(port, secret, route, &cf, Arc::new(move |l: String| engine::push(&log, l))).await?;
     *tg = Some(p);
     Ok(())
 }
@@ -441,6 +534,17 @@ async fn tg_set(app: AppHandle, st: State<'_, AppState>, enabled: bool) -> Resul
     }
     notify(&app).await;
     r
+}
+
+/// Проверить, какие пути до Telegram открыты.
+#[tauri::command]
+async fn tg_test(app: AppHandle, st: State<'_, AppState>) -> Result<(), String> {
+    let own = st.settings.lock().await.tg_cf_domain.clone();
+    let r = zcore::tgproxy::test_routes(&own).await;
+    st.log(format!("[tg] проверка маршрутов: напрямую — {}, Cloudflare — {}", if r.0 { "да" } else { "нет" }, if r.1 { "да" } else { "нет" }));
+    *st.tg_routes.lock().unwrap() = Some(r);
+    notify(&app).await;
+    Ok(())
 }
 
 /// Включить прокси (если выключен) и открыть ссылку tg://proxy — Telegram Desktop
@@ -466,15 +570,33 @@ async fn dns_secure(app: AppHandle, st: State<'_, AppState>, enable: bool) -> Re
         if st.settings.lock().await.dns_backup.is_some() {
             return Ok("Защищённый DNS уже включён.".into());
         }
-        let (backup, doh) = tauri::async_runtime::spawn_blocking(system::dns_enable).await.map_err(|e| e.to_string())??;
+        // Сначала убеждаемся, что сервер отвечает: иначе компьютер остался бы без DNS.
+        let p = zcore::probe::working_dns().await.ok_or(
+            "Провайдер закрыл шифрованный DNS Cloudflare и Google, переключать Windows опасно: сайты перестали бы открываться. DNS не изменён.",
+        )?;
+        let (backup, doh) = tauri::async_runtime::spawn_blocking(move || system::dns_enable(p)).await.map_err(|e| e.to_string())??;
+        // И проверяем после: адреса должны находиться.
+        let mut alive = false;
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if !zcore::probe::system_resolve("example.com").await.is_empty() {
+                alive = true;
+                break;
+            }
+        }
+        if !alive {
+            let b = backup.clone();
+            tauri::async_runtime::spawn_blocking(move || system::dns_restore(&b)).await.map_err(|e| e.to_string())??;
+            return Err(format!("С DNS {} сайты не находятся, вернул прежние настройки.", p.title));
+        }
         let mut s = st.settings.lock().await;
         s.dns_backup = Some(backup);
         s.save()?;
-        st.log(format!("> DNS сетевых адаптеров: 1.1.1.1 (Cloudflare){}", if doh { ", шифрование DoH" } else { "" }));
+        st.log(format!("> DNS сетевых адаптеров: {} ({}){}", p.v4[0], p.title, if doh { ", шифрование DoH" } else { "" }));
         if doh {
-            "Включён DNS Cloudflare 1.1.1.1 с шифрованием (DoH).".to_string()
+            format!("Включён DNS {} с шифрованием (DoH).", p.title)
         } else {
-            "Включён DNS Cloudflare 1.1.1.1. Эта версия Windows не умеет шифровать DNS — если сайты всё ещё не открываются, включите «Безопасный DNS» в настройках браузера.".to_string()
+            format!("Включён DNS {}. Эта версия Windows не умеет шифровать DNS. Если сайты всё ещё не открываются, включите «Безопасный DNS» в настройках браузера.", p.title)
         }
     } else {
         let Some(backup) = st.settings.lock().await.dns_backup.clone() else {
@@ -512,30 +634,19 @@ async fn failing_groups(st: &AppState, settings: &Settings) -> Vec<Group> {
     if groups.is_empty() {
         return vec![];
     }
-    let expected: Vec<(Group, u32, u32)> = {
-        let rep = st.report.lock().await;
-        groups
-            .iter()
-            .filter_map(|g| {
-                let gr = rep.as_ref()?.group(*g)?;
-                let cur = settings.strategies.get(g)?;
-                let o = gr.tried.iter().find(|o| o.strategy.key() == cur.key())?;
-                Some((*g, o.min_score.min(o.score), o.max_score))
-            })
-            .collect()
-    };
-    let det = detector(st, settings, groups, HEAL_BUDGET);
+    let rep = st.report.lock().await.clone();
+    let mut det = detector(st, settings, groups.clone(), HEAL_BUDGET);
+    if video_mode(settings, rep.as_ref()) {
+        // В режиме для видео первое соединение к googlevideo намеренно обрывается:
+        // проверка приняла бы это за поломку.
+        det.targets.retain(|t| t.id != "yt-video");
+    }
     let now = det.check().await;
     // Всё по нулям — скорее всего пропал интернет, а не сломался обход.
-    if now.iter().all(|(_, sc, _)| *sc == 0) {
+    if !now.iter().any(|r| r.ok) {
         return vec![];
     }
-    now.into_iter()
-        .filter(|(g, sc, max)| {
-            expected.iter().any(|(eg, esc, emax)| eg == g && *emax > 0 && *max > 0 && sc * emax < esc * max)
-        })
-        .map(|(g, ..)| g)
-        .collect()
+    groups.into_iter().filter(|g| known_results(rep.as_ref(), settings, *g).is_some_and(|b| degraded(*g, b, &now, &det.targets))).collect()
 }
 
 async fn heal_once(app: &AppHandle) -> Result<(), String> {
@@ -571,7 +682,7 @@ async fn heal_once(app: &AppHandle) -> Result<(), String> {
     };
     drop(det);
     if !report.cancelled {
-        apply_report(&st, &report.groups).await;
+        apply_report(&st, &report.groups, true).await;
         // Объединяем с прошлым отчётом: обновились только эти группы.
         let mut rep = st.report.lock().await;
         let merged = match rep.take() {
@@ -602,16 +713,17 @@ async fn heal_once(app: &AppHandle) -> Result<(), String> {
 
 // ---------------- трей ----------------
 
-fn update_tray(app: &AppHandle, running: bool) {
+fn update_tray(app: &AppHandle, running: bool, tg: bool) {
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(if running { "ShmelPK Zapret — обход включён" } else { "ShmelPK Zapret — выключен" }));
     }
     if let Some(item) = app.try_state::<TrayToggle>() {
         let _ = item.0.set_text(if running { "Выключить обход" } else { "Включить обход" });
+        let _ = item.1.set_text(if tg { "Выключить прокси Telegram" } else { "Включить прокси Telegram" });
     }
 }
 
-struct TrayToggle(MenuItem<tauri::Wry>);
+struct TrayToggle(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>);
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -663,14 +775,17 @@ fn main() {
                 detecting: AtomicBool::new(false),
                 cancel: Arc::new(AtomicBool::new(false)),
                 tg: Mutex::new(None),
+                tg_routes: std::sync::Mutex::new(None),
+                timestamps: AtomicBool::new(false),
             });
 
             // Трей
             let toggle = MenuItem::with_id(app, "toggle", "Включить обход", true, None::<&str>)?;
             let open = MenuItem::with_id(app, "open", "Открыть", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &toggle, &exit])?;
-            app.manage(TrayToggle(toggle));
+            let tg = MenuItem::with_id(app, "tg", "Включить прокси Telegram", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &toggle, &tg, &exit])?;
+            app.manage(TrayToggle(toggle, tg));
             let mut tray = TrayIconBuilder::with_id("main")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -684,6 +799,17 @@ fn main() {
                             let running = st.engine.lock().await.is_running();
                             let r = if running { disable(app.clone(), st).await } else { enable(app.clone(), st).await };
                             if let Err(e) = r {
+                                show_main(&app);
+                                let _ = app.emit("error", e);
+                            }
+                        });
+                    }
+                    "tg" => {
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let st = app.state::<AppState>();
+                            let on = st.tg.lock().await.is_some();
+                            if let Err(e) = tg_set(app.clone(), st, !on).await {
                                 show_main(&app);
                                 let _ = app.emit("error", e);
                             }
@@ -739,7 +865,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state, get_report, enable, disable, select_strategy, save_settings,
-            autodetect, cancel_autodetect, stop_foreign, get_log, tg_set, tg_connect, dns_secure
+            autodetect, cancel_autodetect, stop_foreign, get_log, tg_set, tg_test, tg_connect, dns_secure
         ])
         .build(tauri::generate_context!())
         .expect("ошибка запуска приложения")

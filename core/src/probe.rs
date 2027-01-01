@@ -45,6 +45,15 @@ impl Target {
     }
 }
 
+/// Цели проверки. `custom` — домены пользователя: первые три тоже участвуют в подборе.
+pub fn targets_with(custom: &[String]) -> Vec<Target> {
+    let mut v = default_targets();
+    for d in custom.iter().filter(|d| !Group::Other.domains().contains(&d.as_str())).take(3) {
+        v.push(Target::new(&format!("my-{d}"), Group::Other, d, "/", 32 * 1024, 1));
+    }
+    v
+}
+
 pub fn default_targets() -> Vec<Target> {
     use Group::*;
     let mut v = vec![
@@ -60,6 +69,10 @@ pub fn default_targets() -> Vec<Target> {
         Target::new("tg-ws2", Telegram, "kws2.web.telegram.org", "/apiws", 1, 3),
         Target::new("tg-ws4", Telegram, "kws4.web.telegram.org", "/apiws", 1, 1),
         Target::new("other-rt", Other, "rutracker.org", "/forum/index.php", 32 * 1024, 1),
+        // Несколько сайтов: если один закрыт по IP, остальные всё равно подбираются.
+        Target::new("other-x", Other, "x.com", "/", 32 * 1024, 1),
+        Target::new("other-ig", Other, "www.instagram.com", "/", 32 * 1024, 1),
+        Target::new("other-wa", Other, "web.whatsapp.com", "/", 32 * 1024, 1),
     ];
     for t in v.iter_mut() {
         t.ws = t.host.starts_with("kws");
@@ -68,12 +81,23 @@ pub fn default_targets() -> Vec<Target> {
     v
 }
 
-/// Настоящий видеосервер YouTube. Имя узла (sn-xxxx) берётся из ответа
-/// redirector.googlevideo.com/report_mapping — у каждого провайдера свой.
+/// Настоящий видеосервер YouTube. redirector.googlevideo.com/report_mapping отвечает
+/// понятным именем кластера («1.2.3.4 => rostelecom-bka5 (…)»), а в адресе сервера оно
+/// записано простым шифром замены: rostelecom-bka5 → sn-gvnuxaxjvh-c356.
 pub fn youtube_node_target(body: &str) -> Option<Target> {
-    let i = body.find("sn-")?;
-    let name: String = body[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    if name.len() < 6 || name.len() > 40 {
+    const PLAIN: &[u8] = b"uzpkfa50vqlgb61wrmhc72xsnid83ytoje94-";
+    const CODED: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz-";
+    let word = body.split("=>").nth(1)?.split_whitespace().next()?;
+    let name = if word.starts_with("sn-") {
+        word.to_string()
+    } else {
+        let mut n = String::from("sn-");
+        for b in word.bytes() {
+            n.push(CODED[PLAIN.iter().position(|p| *p == b)?] as char);
+        }
+        n
+    };
+    if name.len() < 6 || name.len() > 40 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
     }
     let host = format!("rr1---{name}.googlevideo.com");
@@ -242,6 +266,8 @@ async fn run_request(t: &Target, addr: SocketAddr, to: Timeouts, cfg: Arc<rustls
 
     let mut buf = vec![0u8; 16 * 1024];
     let mut head: Vec<u8> = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
+    let mut end: Option<End> = None;
     let mut body: Vec<u8> = Vec::new();
     let finish = |res: &mut ProbeResult, body: &[u8]| {
         if t.capture && !body.is_empty() {
@@ -272,18 +298,54 @@ async fn run_request(t: &Target, addr: SocketAddr, to: Timeouts, cfg: Arc<rustls
             return if res.status.is_some() { Ok(()) } else { Err((FailKind::Reset, "соединение закрыто без ответа".into())) };
         }
         res.bytes += n;
-        if res.status.is_none() {
-            head.extend_from_slice(&buf[..n.min(64)]);
+        if end.is_none() {
+            head.extend_from_slice(&buf[..n]);
             res.status = parse_status(&head);
+            end = response_end(&head);
         }
+        tail.extend_from_slice(&buf[..n]);
+        tail.drain(..tail.len().saturating_sub(5));
         if t.capture && body.len() < 4096 {
             body.extend_from_slice(&buf[..n.min(4096 - body.len())]);
         }
-        if res.status.is_some() && (res.bytes >= min_bytes || (t.ws && res.status == Some(101))) {
+        // Короткий ответ пришёл целиком, хотя сервер не закрыл соединение: это успех, а не зависание.
+        let whole = match end {
+            Some(End::At(k)) => res.bytes >= k,
+            Some(End::Chunked) => tail == b"0\r\n\r\n",
+            _ => false,
+        };
+        if res.status.is_some() && (whole || res.bytes >= min_bytes || (t.ws && res.status == Some(101))) {
             finish(res, &body);
             return Ok(());
         }
     }
+}
+
+/// Где заканчивается ответ.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    /// Столько байт вместе с заголовками.
+    At(usize),
+    Chunked,
+    /// До закрытия соединения.
+    Close,
+}
+
+/// None, пока заголовки не пришли целиком.
+fn response_end(head: &[u8]) -> Option<End> {
+    let h = match head.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(p) => p + 4,
+        None => return (head.len() > 32 * 1024).then_some(End::Close),
+    };
+    if matches!(parse_status(head), Some(204 | 304)) {
+        return Some(End::At(h));
+    }
+    let text = String::from_utf8_lossy(&head[..h]).to_ascii_lowercase();
+    let field = |n: &str| text.lines().find_map(|l| l.strip_prefix(n)).map(|v| v.trim().to_string());
+    if field("transfer-encoding:").is_some_and(|v| v.contains("chunked")) {
+        return Some(End::Chunked);
+    }
+    Some(field("content-length:").and_then(|v| v.parse::<usize>().ok()).map_or(End::Close, |n| End::At(h + n)))
 }
 
 fn parse_status(head: &[u8]) -> Option<u16> {
@@ -319,17 +381,52 @@ pub struct DnsCheck {
     pub suspicious: bool,
 }
 
-/// Разрешение имени через DNS-over-HTTPS (Cloudflare, затем Google),
-/// при неудаче — через системный DNS. Только IPv4.
+/// Разрешение имени через DNS-over-HTTPS: спрашиваем сразу несколько серверов и берём
+/// первый непустой ответ (часть из них у провайдера бывает закрыта). Если не ответил
+/// никто — системный DNS. Только IPv4.
 pub async fn resolve(host: &str) -> Vec<IpAddr> {
-    for (ip, path) in [("1.1.1.1", "/dns-query"), ("8.8.8.8", "/resolve")] {
-        if let Ok(v) = doh(ip, path, host).await {
+    use futures::stream::{FuturesUnordered, StreamExt};
+    let mut all: FuturesUnordered<_> = [("1.1.1.1", "/dns-query"), ("8.8.8.8", "/resolve"), ("1.0.0.1", "/dns-query"), ("8.8.4.4", "/resolve")]
+        .into_iter()
+        .map(|(ip, path)| doh(ip, path, host))
+        .collect();
+    while let Some(r) = all.next().await {
+        if let Ok(v) = r {
             if !v.is_empty() {
                 return v;
             }
         }
     }
     system_resolve(host).await
+}
+
+/// Серверы шифрованного DNS, на которые программа умеет переключать Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsProvider {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub host: &'static str,
+    pub v4: [&'static str; 2],
+    pub v6: [&'static str; 2],
+}
+
+pub const DNS_PROVIDERS: [DnsProvider; 2] = [
+    DnsProvider { id: "cloudflare", title: "Cloudflare", host: "cloudflare-dns.com", v4: ["1.1.1.1", "1.0.0.1"], v6: ["2606:4700:4700::1111", "2606:4700:4700::1001"] },
+    DnsProvider { id: "google", title: "Google", host: "dns.google", v4: ["8.8.8.8", "8.8.4.4"], v6: ["2001:4860:4860::8888", "2001:4860:4860::8844"] },
+];
+
+/// Первый сервер, до которого из этой сети проходит именно шифрованный DNS. Windows
+/// обращается к нему по имени, поэтому проверяем с тем же именем в TLS.
+pub async fn working_dns() -> Option<DnsProvider> {
+    for p in DNS_PROVIDERS {
+        let t = Target::new("dns", Group::Other, p.host, "/", 1, 1);
+        for ip in p.v4 {
+            if probe_ip(&t, ip.parse().unwrap(), Timeouts::default()).await.ok {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 pub async fn system_resolve(host: &str) -> Vec<IpAddr> {
@@ -361,6 +458,16 @@ pub async fn dns_check(host: &str) -> DnsCheck {
         suspicious = !sys_ok && sec_ok;
     }
     DnsCheck { host: host.into(), system, secure, suspicious }
+}
+
+/// Скачать небольшой текстовый файл по HTTPS. None — не вышло.
+pub async fn https_text(host: &str, path: &str) -> Option<String> {
+    let mut t = Target::new("text", Group::Other, host, path, 64 * 1024, 1);
+    t.capture = true;
+    let ip = *resolve(host).await.first()?;
+    let r = probe_ip(&t, ip, Timeouts::default()).await;
+    let body = r.body.filter(|_| r.ok && r.status == Some(200))?;
+    body.split_once("\r\n\r\n").map(|(_, b)| b.to_string())
 }
 
 async fn doh(server: &str, path: &str, host: &str) -> Result<Vec<IpAddr>, String> {
@@ -401,6 +508,23 @@ mod tests {
         assert_eq!(parse_status(b"HTTP/1.1 404 Not Found\r\n"), Some(404));
         assert_eq!(parse_status(b"garbage"), None);
     }
+
+    #[test]
+    fn end_of_response() {
+        assert_eq!(response_end(b"HTTP/1.1 200 OK\r\nContent-"), None);
+        assert_eq!(response_end(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab"), Some(End::At(43)));
+        assert_eq!(response_end(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"), Some(End::Chunked));
+        assert_eq!(response_end(b"HTTP/1.1 204 No Content\r\n\r\n"), Some(End::At(27)));
+        assert_eq!(response_end(b"HTTP/1.1 200 OK\r\n\r\n"), Some(End::Close));
+    }
+
+    #[test]
+    fn custom_domains_become_targets() {
+        let c: Vec<String> = ["x.com", "a.ru", "b.ru", "c.ru", "d.ru"].map(String::from).to_vec();
+        let t = targets_with(&c);
+        assert_eq!(t.iter().filter(|t| t.id.starts_with("my-")).count(), 3);
+        assert!(!t.iter().any(|t| t.id == "my-x.com"));
+    }
     async fn tls_server(behaviour: &'static str) -> (SocketAddr, Arc<rustls::ClientConfig>) {
         use tokio::net::TcpListener;
         let ck = rcgen::generate_simple_self_signed(vec!["test.local".into()]).unwrap();
@@ -417,9 +541,11 @@ mod tests {
             let mut t = acceptor.accept(s).await.unwrap();
             let mut b = [0u8; 2048];
             let _ = t.read(&mut b).await;
-            let _ = t.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n").await;
+            let len = if behaviour == "short" { 2 } else { 100_000 };
+            let _ = t.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").as_bytes()).await;
             match behaviour {
                 "full" => { let _ = t.write_all(&vec![b'x'; 100_000]).await; let _ = t.shutdown().await; }
+                "short" => { let _ = t.write_all(b"ok").await; let _ = t.flush().await; tokio::time::sleep(Duration::from_secs(10)).await; }
                 "stall" => { let _ = t.write_all(&vec![b'x'; 16_000]).await; let _ = t.flush().await; tokio::time::sleep(Duration::from_secs(10)).await; }
                 _ => {}
             }
@@ -453,6 +579,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_answer_without_close_is_ok() {
+        let (a, c) = tls_server("short").await;
+        let to = Timeouts { stall: Duration::from_millis(800), ..Timeouts::default() };
+        let r = probe_ip_cfg(&t(64 * 1024), a, to, c).await;
+        assert!(r.ok, "{r:?}");
+    }
+
+    #[tokio::test]
     async fn probe_small_target_ok_on_stall_after_min() {
         let (a, c) = tls_server("stall").await;
         let to = Timeouts { stall: Duration::from_millis(800), ..Timeouts::default() };
@@ -469,6 +603,10 @@ mod tests {
         assert!(t.iter().all(|x| crate::lists::group_contains(x.group, &x.host)), "каждая цель должна попадать в список своей группы");
         let node = youtube_node_target("62.0.0.0/16 => sn-4g5e6nze (moscow)\n").unwrap();
         assert_eq!(node.host, "rr1---sn-4g5e6nze.googlevideo.com");
+        // Живой пример: так этот кластер «Ростелекома» называется в адресах видео.
+        let node = youtube_node_target("1.2.3.4 => rostelecom-bka5 (1.2.3.0/24)\n").unwrap();
+        assert_eq!(node.host, "rr1---sn-gvnuxaxjvh-c356.googlevideo.com");
+        assert!(youtube_node_target("x => Плохое (имя)").is_none());
         assert!(crate::lists::group_contains(Group::Youtube, &node.host));
         assert!(youtube_node_target("nothing").is_none());
     }

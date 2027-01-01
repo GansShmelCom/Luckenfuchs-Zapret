@@ -1,6 +1,6 @@
 [package]
 name = "zcore"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "ShmelPK Zapret: каталог стратегий, сборка аргументов winws2, проверка доступности и автоподбор"
 license = "MIT"
@@ -20,3 +20,4 @@ rand = "0.8"
 
 [dev-dependencies]
 rcgen = "0.13"
+tokio = { version = "1", features = ["test-util"] }

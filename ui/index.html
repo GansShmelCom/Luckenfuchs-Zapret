@@ -14,8 +14,8 @@
   </div>
   <nav class="tabs" role="tablist">
     <button role="tab" data-tab="home" aria-selected="true">Главная</button>
-    <button role="tab" data-tab="strategies">Стратегии</button>
     <button role="tab" data-tab="settings">Настройки</button>
+    <button role="tab" data-tab="strategies">Подробности</button>
     <button role="tab" data-tab="log">Журнал</button>
   </nav>
 </header>
@@ -33,88 +33,100 @@
 <!-- Главная -->
 <section id="tab-home" class="tab">
   <div class="hero">
-    <div class="power">
-      <button id="power" class="power-btn" aria-pressed="false"><span id="power-label">Включить</span></button>
-    </div>
+    <button id="power" class="power-btn" aria-pressed="false"><span id="power-label">Начать</span></button>
     <div class="hero-text">
       <p class="status" id="status">Обход выключен</p>
-      <p class="muted" id="status-line">Стратегии ещё не подобраны — нажмите «Подобрать автоматически»</p>
-      <div class="row">
-        <button id="detect" class="btn">Подобрать автоматически</button>
-        <button id="cancel" class="btn ghost" hidden>Отменить</button>
+      <p class="muted" id="status-line"></p>
+      <div id="progress" hidden>
+        <div class="bar" role="progressbar" aria-labelledby="status" id="bar"><div id="bar-fill"></div></div>
+        <p class="muted small" id="progress-count"></p>
       </div>
-      <p class="hint">Программа сама выясняет, как блокирует ваш провайдер, и собирает стратегию отдельно для YouTube, Discord, Telegram и сайтов. Первый подбор — до 10 минут, обход на это время выключается.</p>
+      <div class="row">
+        <button id="detect" class="btn ghost small">Подобрать заново</button>
+        <button id="cancel" class="btn ghost small" hidden>Отменить подбор</button>
+      </div>
     </div>
   </div>
 
   <div id="dns-card" class="card warn" hidden>
     <h3>Провайдер подменяет DNS</h3>
-    <p>Для <b id="dns-host"></b> DNS провайдера выдаёт неверный адрес. Браузер не найдёт сайт, даже если обход работает. Программа может переключить Windows на DNS Cloudflare 1.1.1.1 (в Windows 11 — с шифрованием). Вернуть как было можно в любой момент в «Настройках».</p>
-    <div class="row"><button id="dns-on" class="btn">Включить защищённый DNS</button></div>
-  </div>
-
-  <div id="progress-card" class="card" hidden>
-    <div class="progress-head"><h3 id="progress-title">Подбор стратегий</h3><span id="progress-count" class="muted"></span></div>
-    <div class="bar"><div id="bar-fill"></div></div>
-    <table class="results">
-      <thead><tr><th>Сервис</th><th>Этап</th><th>Сейчас проверяется</th><th>Лучшее</th></tr></thead>
-      <tbody id="live"></tbody>
-    </table>
+    <p>Для <b id="dns-host"></b> он выдаёт неверный адрес, поэтому браузер не найдёт сайт даже с обходом. Программа включит шифрованный DNS, а вернуть прежний можно в «Настройках».</p>
+    <div class="row"><button id="dns-on" class="btn">Включить шифрованный DNS</button></div>
   </div>
 
   <div class="groups" id="groups"></div>
 
   <div class="card tg">
     <div class="progress-head">
-      <h3>Telegram Desktop</h3>
-      <label class="switch"><input type="checkbox" id="tg-switch"> <span id="tg-state">Прокси выключен</span></label>
+      <div><h3>Telegram на компьютере</h3><p class="muted" id="tg-state"></p></div>
+      <button id="tg-switch" class="sw" role="switch" aria-checked="false" aria-label="Прокси для Telegram"></button>
     </div>
-    <p class="muted">Локальный прокси на вашем компьютере: Telegram Desktop подключается к нему, а он передаёт трафик в Telegram по WebSocket, как Telegram Web. Сторонних серверов нет, переписка остаётся зашифрованной.</p>
-    <div class="row">
-      <button id="tg-connect" class="btn">Подключить в Telegram</button>
-      <button id="tg-copy" class="btn ghost small">Скопировать ссылку</button>
+    <div id="tg-on" hidden>
+      <div class="chips" id="tg-chips"></div>
+      <p class="small" id="tg-advice" hidden></p>
+      <div class="row">
+        <button id="tg-connect" class="btn">Подключить Telegram</button>
+        <button id="tg-copy" class="btn ghost small">Скопировать ссылку</button>
+        <button id="tg-test" class="btn ghost small">Проверить маршруты</button>
+      </div>
     </div>
-    <p class="hint">Звонки Telegram через прокси не идут — для звонков и для телефона используйте VPN ShmelPK.</p>
+    <p class="hint">Для Telegram Desktop нужен этот прокси: обход выше помогает только веб-версии. Звонки через прокси не идут.</p>
   </div>
-
-  <details id="diag" class="card" hidden>
-    <summary><h3>Что показала диагностика</h3></summary>
-    <div id="diag-body"></div>
-  </details>
-</section>
-
-<!-- Стратегии -->
-<section id="tab-strategies" class="tab" hidden>
-  <div class="card">
-    <h3>Стратегии по сервисам</h3>
-    <p class="muted">Обычно хватает автоподбора, а если провайдер поменяет блокировку, программа сама подберёт заново. Здесь можно вручную выбрать другую стратегию из проверенных при последнем подборе.</p>
-  </div>
-  <div id="strategy-groups"></div>
 </section>
 
 <!-- Настройки -->
 <section id="tab-settings" class="tab" hidden>
-  <form id="settings" class="card">
-    <h3>Настройки</h3>
-    <label class="check"><input type="checkbox" id="s-autostart"> Запускать вместе с Windows и сразу включать обход</label>
-    <label class="check"><input type="checkbox" id="s-heal"> Самовосстановление: проверять каждые 12 минут и подбирать заново, если что-то перестало открываться</label>
-    <label class="check"><input type="checkbox" id="s-quic"> Обход для QUIC (HTTP/3) — ускоряет YouTube в Chrome</label>
-    <label class="check"><input type="checkbox" id="s-voice"> Голосовые каналы Discord</label>
-    <label for="s-domains" class="field">Свои сайты для обхода, по одному на строку</label>
-    <textarea id="s-domains" rows="5" placeholder="example.com"></textarea>
-    <p class="hint">YouTube, Discord, Telegram, rutracker, X, Instagram и Facebook уже в списке. Остальной трафик идёт без изменений, банки и госуслуги не затрагиваются.</p>
-    <div class="row"><button class="btn" type="submit">Сохранить</button><span id="saved" class="muted" role="status"></span></div>
+  <form id="settings">
+    <div class="card">
+      <h3>Свои сайты</h3>
+      <label for="s-domains" class="muted">Добавьте адреса, которые тоже нужно открывать, по одному в строке</label>
+      <textarea id="s-domains" rows="4" placeholder="example.com"></textarea>
+      <p class="hint">YouTube, Discord, Telegram, WhatsApp, Signal, Instagram, Facebook, X, LinkedIn, RuTracker и Википедия уже в списке. Остальной трафик идёт без изменений.</p>
+    </div>
+    <div class="card">
+      <h3>Обход</h3>
+      <label class="check"><input type="checkbox" id="s-autostart"><span>Запускать вместе с Windows<small>Обход включится сам.</small></span></label>
+      <label class="check"><input type="checkbox" id="s-heal"><span>Чинить обход автоматически<small>Каждые 12 минут программа проверяет сайты и подбирает стратегию заново, если они перестали открываться.</small></span></label>
+      <label class="check"><input type="checkbox" id="s-voice"><span>Голосовые каналы Discord</span></label>
+      <label class="check"><input type="checkbox" id="s-quic"><span>Обход для QUIC<small>Ускоряет YouTube в Chrome. Выключите, если видео стало хуже.</small></span></label>
+      <label for="s-video" class="field">Если видео YouTube зависают</label>
+      <select id="s-video"><option value="auto">Помогать, если нужно (рекомендуется)</option><option value="on">Помогать всегда, видео может грузиться медленнее</option><option value="off">Не вмешиваться</option></select>
+      <p class="hint" id="video-state"></p>
+    </div>
+    <div class="card">
+      <h3>Telegram</h3>
+      <label for="s-route" class="field">Как идти до Telegram</label>
+      <select id="s-route"><option value="auto">Напрямую, а если закрыто, через Cloudflare</option><option value="direct">Только напрямую</option><option value="cloudflare">Только через Cloudflare</option></select>
+      <p class="hint">Через Cloudflare соединение идёт по доменам автора tg-ws-proxy. Переписка зашифрована, но владелец домена может видеть ваш IP. Можно указать свой домен.</p>
+      <div class="two">
+        <div><label for="s-cf" class="field">Свой домен на Cloudflare</label><input type="text" id="s-cf" placeholder="Необязательно"></div>
+        <div><label for="s-port" class="field">Порт прокси</label><input type="number" id="s-port" min="1024" max="65535" required></div>
+      </div>
+    </div>
+    <div class="savebar"><button class="btn" type="submit">Сохранить</button><span id="saved" class="muted" role="status"></span></div>
   </form>
   <div class="card">
-    <h3>DNS</h3>
-    <p class="muted" id="dns-state">DNS не менялся программой.</p>
-    <div class="row"><button id="dns-toggle" class="btn ghost small">Включить защищённый DNS</button></div>
+    <h3>Шифрованный DNS</h3>
+    <p class="muted" id="dns-state"></p>
+    <div class="row"><button id="dns-toggle" class="btn ghost small">Включить</button></div>
   </div>
+  <p class="muted small">Версия <span id="version"></span>, стратегии от <span id="catalog"></span>. Движок zapret2 (bol-van), драйвер WinDivert.</p>
+</section>
+
+<!-- Подробности -->
+<section id="tab-strategies" class="tab" hidden>
   <div class="card">
-    <h3>Не работает?</h3>
-    <p class="muted">Если подбор показывает «блокировка по IP» или ничего не нашёл, провайдер блокирует на уровне адресов. Обход DPI тут бессилен — поможет только VPN. Подключите подписку ShmelPK.</p>
-    <p class="muted">Версия <span id="version"></span>. Движок: zapret2 (bol-van), драйвер WinDivert.</p>
+    <h3>Для тех, кто хочет разобраться</h3>
+    <p class="muted">Здесь видно, как именно блокирует провайдер и какие стратегии проверены. Обычно менять ничего не нужно: всё делает автоподбор.</p>
   </div>
+  <div id="progress-card" class="card" hidden>
+    <h3>Ход подбора</h3>
+    <div class="scroll"><table class="results">
+      <thead><tr><th>Сервис</th><th>Этап</th><th>Сейчас проверяется</th><th>Лучшее</th></tr></thead>
+      <tbody id="live"></tbody>
+    </table></div>
+  </div>
+  <div id="strategy-groups"></div>
 </section>
 
 <!-- Журнал -->

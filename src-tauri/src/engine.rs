@@ -135,7 +135,7 @@ pub fn foreign_instances(own_pid: Option<u32>) -> Vec<(String, u32)> {
     {
         use std::os::windows::process::CommandExt;
         let mut found = Vec::new();
-        for image in ["winws.exe", "winws2.exe"] {
+        for image in ["winws.exe", "winws2.exe", "goodbyedpi.exe"] {
             let out = std::process::Command::new("tasklist")
                 .args(["/FI", &format!("IMAGENAME eq {image}"), "/FO", "CSV", "/NH"])
                 .creation_flags(CREATE_NO_WINDOW)
