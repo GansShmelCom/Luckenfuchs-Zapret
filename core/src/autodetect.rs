@@ -151,11 +151,14 @@ pub struct Detector<'a> {
     /// Стратегии остальных групп, которые остаются включёнными во время подбора
     /// (используется при самовосстановлении одной группы).
     pub fixed: Vec<(Group, Strategy)>,
+    /// Что работало до этого подбора: пробуется первым.
+    pub prior: Vec<(Group, Strategy)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     Seeds,
+    Proven,
     Expand,
     Extras,
     Final,
@@ -166,6 +169,7 @@ impl Phase {
     fn title(self) -> &'static str {
         match self {
             Phase::Seeds => "разведка",
+            Phase::Proven => "проверенные стратегии",
             Phase::Expand => "подбор по рабочим приёмам",
             Phase::Extras => "запасные стратегии",
             Phase::Final => "проверка стабильности",
@@ -212,6 +216,10 @@ impl Search {
             }
             match self.phase {
                 Phase::Seeds => {
+                    self.queue = generator::proven(catalog, self.group).into();
+                    self.phase = Phase::Proven;
+                }
+                Phase::Proven => {
                     let scores: Vec<(String, u32)> = self.report.tried.iter().map(|o| (o.strategy.id.clone(), o.pct(false))).collect();
                     self.queue = generator::expand(&generator::rank_foolings(&scores)).into();
                     self.phase = Phase::Expand;
@@ -356,8 +364,9 @@ impl<'a> Detector<'a> {
             let _ = engine.start(self.args(&[])).await;
         }
         rep.baseline = measure(&targets, &ips, self.timeouts).await;
-        if let Some(node) = node_from(&rep.baseline) {
-            ips.insert(node.host.clone(), resolve(&node.host).await);
+        if let Some((node, list)) = live_node(&rep.baseline).await {
+            ips.insert(node.host.clone(), list);
+            rep.baseline.extend(measure(std::slice::from_ref(&node), &ips, self.timeouts).await);
             targets.push(node);
         }
         let mut searches: Vec<Search> = Vec::new();
@@ -380,11 +389,12 @@ impl<'a> Detector<'a> {
                 GroupStatus::Searching
             };
             let phase = if gr.status == GroupStatus::Searching { Phase::Seeds } else { Phase::Done };
+            let prior = self.prior.iter().filter(|(p, _)| p == g).map(|(_, s)| s.clone());
             searches.push(Search {
                 group: *g,
                 targets: reachable,
                 phase,
-                queue: generator::seeds().into(),
+                queue: prior.chain(generator::seeds()).collect(),
                 keys: HashSet::new(),
                 verify: None,
                 final_list: VecDeque::new(),
@@ -430,11 +440,12 @@ impl<'a> Detector<'a> {
             for ((i, pick), mut o) in picks.into_iter().zip(outcomes) {
                 // Видеосервер YouTube узнаётся из ответа redirector, когда он открылся.
                 if searches[i].group == Group::Youtube && !node_known {
-                    if let Some(node) = node_from(&o.results) {
-                        ips.insert(node.host.clone(), resolve(&node.host).await);
+                    if let Some((node, list)) = live_node(&o.results).await {
+                        ips.insert(node.host.clone(), list);
                         searches[i].targets.push(node);
-                        node_known = true;
                     }
+                    // Второй раз не ищем: ответ для этой сети тот же.
+                    node_known = node_from(&o.results).is_some();
                 }
                 o.stage = searches[i].phase.title().into();
                 let s = &mut searches[i];
@@ -528,30 +539,39 @@ impl<'a> Detector<'a> {
         outcome(st, &s.targets, results)
     }
 
-    /// Быстрая проверка групп при работающем движке (для самовосстановления):
-    /// (группа, баллы, максимум) по целям каждой группы.
-    pub async fn check(&self) -> Vec<(Group, u32, u32)> {
+    /// Быстрая проверка групп при работающем движке (для самовосстановления).
+    pub async fn check(&self) -> Vec<ProbeResult> {
         let targets: Vec<Target> = self.targets.iter().filter(|t| self.groups.contains(&t.group)).cloned().collect();
         let ips = resolve_all(&targets).await;
-        let results = measure(&targets, &ips, self.timeouts).await;
-        self.groups
-            .iter()
-            .map(|g| {
-                let (mut sc, mut max) = (0, 0);
-                for (t, r) in targets.iter().zip(&results).filter(|(t, _)| t.group == *g) {
-                    max += t.weight;
-                    if r.ok {
-                        sc += t.weight;
-                    }
-                }
-                (*g, sc, max)
-            })
-            .collect()
+        measure(&targets, &ips, self.timeouts).await
     }
+}
+
+/// Стало ли группе хуже, чем при подборе. Сравниваются только цели, которые есть в обоих
+/// замерах: при подборе закрытые по IP адреса исключаются, а видеосервер YouTube
+/// добавляется, и сравнение общих сумм давало бы ложную тревогу при каждой проверке.
+pub fn degraded(group: Group, before: &[ProbeResult], now: &[ProbeResult], targets: &[Target]) -> bool {
+    let (mut was, mut is) = (0, 0);
+    for t in targets.iter().filter(|t| t.group == group) {
+        let (Some(b), Some(n)) = (before.iter().find(|r| r.target == t.id), now.iter().find(|r| r.target == t.id)) else { continue };
+        was += if b.ok { t.weight } else { 0 };
+        is += if n.ok { t.weight } else { 0 };
+    }
+    is < was
 }
 
 fn node_from(results: &[ProbeResult]) -> Option<Target> {
     results.iter().find(|r| r.ok && r.target == "yt-video").and_then(|r| r.body.as_deref()).and_then(youtube_node_target)
+}
+
+/// Видеосервер, если он известен и до него есть соединение. Недоступный по IP узел в оценку
+/// не берём: обход DPI его не откроет, и ни одна стратегия не набрала бы полный балл.
+async fn live_node(results: &[ProbeResult]) -> Option<(Target, Vec<IpAddr>)> {
+    let node = node_from(results)?;
+    let ips = resolve(&node.host).await;
+    let to = Duration::from_secs(3);
+    let addr = std::net::SocketAddr::new(*ips.first()?, 443);
+    matches!(tokio::time::timeout(to, tokio::net::TcpStream::connect(addr)).await, Ok(Ok(_))).then_some((node, ips))
 }
 
 fn error_outcome(s: &Strategy, max: u32, e: String) -> CandidateOutcome {
@@ -693,6 +713,40 @@ mod tests {
         assert!(n > 30, "{n}");
     }
 
+    #[test]
+    fn proven_strategies_come_right_after_seeds() {
+        let c = Catalog::embedded();
+        let mut s = search();
+        let mut ids = Vec::new();
+        while let Some(Pick::New(st)) = s.next(&c) {
+            s.on_new(o(&st.id, 0, 5));
+            ids.push(st.id);
+        }
+        let n = generator::seeds().len();
+        assert!(!ids[..n].iter().any(|i| i.starts_with("fs-")));
+        assert!(ids[n].starts_with("fs-"), "{}", ids[n]);
+    }
+
+    #[test]
+    fn heal_compares_only_common_targets() {
+        let all = crate::probe::default_targets();
+        let r = |id: &str, g: Group, ok: bool| {
+            let t = Target { id: id.into(), group: g, ..all[0].clone() };
+            ProbeResult { ok, ..ProbeResult::failed(&t, FailKind::Tcp, "") }
+        };
+        use Group::*;
+        // telegram.org закрыт по IP и при подборе исключён: его неудача сейчас — не поломка.
+        let before = vec![r("tg-web", Telegram, true), r("tg-ws2", Telegram, true)];
+        let now = vec![r("tg-site", Telegram, false), r("tg-web", Telegram, true), r("tg-ws2", Telegram, true)];
+        assert!(!degraded(Telegram, &before, &now, &all));
+        // Главная YouTube не открывалась и при подборе, видеосервер в быстрой проверке не участвует.
+        let before = vec![r("yt-main", Youtube, false), r("yt-img", Youtube, true), r("yt-video", Youtube, true), r("yt-node", Youtube, true)];
+        let now = vec![r("yt-main", Youtube, false), r("yt-img", Youtube, true), r("yt-video", Youtube, true)];
+        assert!(!degraded(Youtube, &before, &now, &all));
+        let now = vec![r("yt-main", Youtube, false), r("yt-img", Youtube, false), r("yt-video", Youtube, true)];
+        assert!(degraded(Youtube, &before, &now, &all));
+    }
+
     struct FakeEngine {
         started: Vec<Vec<String>>,
     }
@@ -717,6 +771,7 @@ mod tests {
             budget: Duration::from_secs(60),
             groups: vec![Group::Youtube, Group::Discord],
             fixed: vec![(Group::Telegram, st("tg"))],
+            prior: vec![],
         };
         let mut e = FakeEngine { started: vec![] };
         let mut a = search();

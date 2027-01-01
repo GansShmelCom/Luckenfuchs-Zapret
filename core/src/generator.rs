@@ -7,6 +7,7 @@
 //!   fake с каждым способом «испортить» поддельный пакет (fooling), hostfakesplit,
 //!   seqovl. По результату видно, какие fooling проходят у этого провайдера:
 //!   поддельный пакет должен дойти до ТСПУ, но быть отброшен сервером.
+//! * **Проверенные** — готовые стратегии из сборки Flowseal для этой группы.
 //! * **Расширение** — для двух лучших fooling перебираются способы резки и
 //!   позиции, fake с именем google, двойной fake, fakedsplit, hostfakesplit.
 //! * **Запас** — стратегии из каталога (его можно обновлять с сервера),
@@ -15,6 +16,7 @@
 //! Все аргументы — функции из zapret-antidpi.lua движка, проверенного коммита.
 
 use crate::catalog::{Catalog, Strategy};
+use crate::lists::Group;
 
 /// Способы сделать поддельный пакет «невидимым» для сервера.
 /// (id для имени стратегии, аргументы lua-desync)
@@ -96,6 +98,11 @@ pub fn expand(foolings: &[&str]) -> Vec<Strategy> {
         s("dis-many", "multidisorder по 7 точкам", &["multidisorder:pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1".into()]),
     ]);
     v
+}
+
+/// Проверенные стратегии каталога для группы (пробуются между разведкой и расширением).
+pub fn proven(catalog: &Catalog, group: Group) -> Vec<Strategy> {
+    catalog.proven.iter().filter(|p| p.groups.contains(&group)).map(|p| p.strategy.clone()).collect()
 }
 
 /// Этап 3: стратегии каталога, которых ещё не было.

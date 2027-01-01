@@ -10,7 +10,10 @@
 //! Снаружи соединение выглядит как обычный HTTPS к web.telegram.org — этим же
 //! путём работает Telegram Web. Содержимое MTProto не расшифровывается:
 //! прокси снимает только внешний слой обфускации и надевает новый.
-//! Если WebSocket недоступен, используется прямое TCP-соединение с DC.
+//!
+//! Если прямой путь закрыт по IP, соединение идёт через Cloudflare: к доменам, у которых
+//! kwsN указывает на серверы Telegram (по умолчанию — домены автора tg-ws-proxy, можно
+//! задать свой). Если WebSocket недоступен совсем, остаётся прямое TCP-соединение с DC.
 //! Звонки (UDP) через прокси не идут.
 
 use crate::probe::{getrandom_fill, resolve, tls_config};
@@ -18,10 +21,15 @@ use crate::util::hex;
 use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest, Sha256};
+use futures::stream::{FuturesUnordered, StreamExt};
+use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -228,7 +236,12 @@ impl Splitter {
 
 // ---------------- WebSocket-клиент ----------------
 
-type Tls = tokio_rustls::client::TlsStream<TcpStream>;
+/// Поток до Telegram: TLS или, если TLS до Cloudflare режут, обычный TCP.
+/// Внутри всё равно зашифрованный MTProto.
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+type Io = Box<dyn Stream>;
+type Ws = (WsReader<ReadHalf<Io>>, WsWriter<WriteHalf<Io>>);
 
 pub struct WsReader<R> {
     rd: R,
@@ -330,17 +343,27 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
     }
 }
 
-async fn ws_connect(ip: IpAddr, host: &str, path: &str) -> Result<(WsReader<ReadHalf<Tls>>, WsWriter<WriteHalf<Tls>>), String> {
-    let tcp = timeout(Duration::from_secs(5), TcpStream::connect(SocketAddr::new(ip, 443)))
+async fn ws_connect(ip: IpAddr, host: &str, path: &str) -> Result<Ws, String> {
+    ws_connect_to(SocketAddr::new(ip, 443), host, path, true).await
+}
+
+async fn ws_connect_to(addr: SocketAddr, host: &str, path: &str, secure: bool) -> Result<Ws, String> {
+    let tcp = timeout(Duration::from_secs(5), TcpStream::connect(addr))
         .await
         .map_err(|_| "таймаут TCP".to_string())?
         .map_err(|e| format!("TCP: {e}"))?;
     let _ = tcp.set_nodelay(true);
-    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| "имя хоста")?;
-    let mut tls = timeout(Duration::from_secs(6), TlsConnector::from(tls_config()).connect(name, tcp))
-        .await
-        .map_err(|_| "таймаут TLS".to_string())?
-        .map_err(|e| format!("TLS: {e}"))?;
+    let mut tls: Io = if secure {
+        let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| "имя хоста")?;
+        Box::new(
+            timeout(Duration::from_secs(6), TlsConnector::from(tls_config()).connect(name, tcp))
+                .await
+                .map_err(|_| "таймаут TLS".to_string())?
+                .map_err(|e| format!("TLS: {e}"))?,
+        )
+    } else {
+        Box::new(tcp)
+    };
     let mut key = [0u8; 16];
     getrandom_fill(&mut key);
     let req = format!(
@@ -375,14 +398,51 @@ async fn ws_connect(ip: IpAddr, host: &str, path: &str) -> Result<(WsReader<Read
 // ---------------- сервер ----------------
 
 enum Upstream {
-    Ws(WsReader<ReadHalf<Tls>>, WsWriter<WriteHalf<Tls>>),
+    Ws(WsReader<ReadHalf<Io>>, WsWriter<WriteHalf<Io>>),
     Tcp(TcpStream),
 }
 
-/// Последний рабочий путь для (DC, медиа): адрес и имя.
-type RouteCache = Arc<Mutex<HashMap<(u16, bool), (IpAddr, String)>>>;
+/// Каким путём идти до Telegram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    /// Напрямую, а если не выходит — через Cloudflare.
+    #[default]
+    Auto,
+    Direct,
+    Cloudflare,
+}
 
-async fn connect_upstream(dc: u16, media: bool, test: bool, cache: &RouteCache, log: &Log) -> Result<(Upstream, String), String> {
+/// Состояние для интерфейса.
+#[derive(Default)]
+pub struct Stats {
+    pub active: AtomicU32,
+    pub total: AtomicU32,
+    pub down: AtomicU64,
+    /// Последнее соединение пошло через Cloudflare.
+    pub via_cf: AtomicBool,
+}
+
+/// Общее для всех соединений прокси.
+struct Hub {
+    route: Route,
+    /// Последний рабочий прямой путь для (DC, медиа).
+    cache: Mutex<HashMap<(u16, bool), (IpAddr, String)>>,
+    /// До какого момента не пробовать прямой путь: он недавно не сработал.
+    direct_off: Mutex<HashMap<(u16, bool), Instant>>,
+    cf: Mutex<Vec<String>>,
+    /// Домен, который сработал последним, пробуется первым.
+    cf_last: Mutex<Option<String>>,
+    stats: Arc<Stats>,
+    log: Log,
+}
+
+const DIRECT_COOLDOWN: Duration = Duration::from_secs(120);
+/// Фора прямому пути, прежде чем параллельно пробовать Cloudflare.
+const CF_DELAY: Duration = Duration::from_millis(2500);
+
+/// Прямой WebSocket-вход Telegram.
+async fn direct(hub: &Hub, dc: u16, media: bool, test: bool) -> Result<Ws, String> {
     let wdc = if dc == 203 { 2 } else { dc };
     let mut domains = Vec::new();
     if media {
@@ -392,7 +452,7 @@ async fn connect_upstream(dc: u16, media: bool, test: bool, cache: &RouteCache, 
     let path = if test { "/apiws_test" } else { "/apiws" };
 
     let mut routes: Vec<(IpAddr, String)> = Vec::new();
-    if let Some(r) = cache.lock().unwrap().get(&(dc, media)).cloned() {
+    if let Some(r) = hub.cache.lock().unwrap().get(&(dc, media)).cloned() {
         routes.push(r);
     }
     let web: IpAddr = WEB_IP.parse().unwrap();
@@ -404,30 +464,213 @@ async fn connect_upstream(dc: u16, media: bool, test: bool, cache: &RouteCache, 
             routes.push((ip, d.clone()));
         }
     }
-    routes.dedup();
+    let mut seen = std::collections::HashSet::new();
+    routes.retain(|r| seen.insert(r.clone()));
     let mut errors = Vec::new();
     for (ip, d) in routes {
         match ws_connect(ip, &d, path).await {
-            Ok((r, w)) => {
-                cache.lock().unwrap().insert((dc, media), (ip, d.clone()));
-                return Ok((Upstream::Ws(r, w), format!("WS {d} ({ip})")));
+            Ok(ws) => {
+                hub.cache.lock().unwrap().insert((dc, media), (ip, d));
+                return Ok(ws);
             }
             Err(e) => errors.push(format!("{d}@{ip}: {e}")),
         }
     }
-    cache.lock().unwrap().remove(&(dc, media));
-    if let Some((_, ip)) = DC_IPS.iter().find(|(n, _)| *n == wdc) {
-        let addr: SocketAddr = format!("{ip}:443").parse().unwrap();
-        if let Ok(Ok(s)) = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
-            let _ = s.set_nodelay(true);
-            log(format!("[tg] DC{dc}: WebSocket недоступен ({}), прямое соединение", errors.join("; ")));
-            return Ok((Upstream::Tcp(s), format!("TCP {ip}")));
-        }
-    }
-    Err(format!("DC{dc}: нет пути — {}", errors.join("; ")))
+    hub.cache.lock().unwrap().remove(&(dc, media));
+    Err(errors.join("; "))
 }
 
-async fn handle_client(mut client: TcpStream, secret: [u8; 16], cache: RouteCache, log: Log) {
+/// Через Cloudflare: домены, у которых kwsN указывает на серверы Telegram. Следующий домен
+/// пробуется через секунду после предыдущего, побеждает первый ответивший.
+async fn cloudflare(hub: &Hub, dc: u16) -> Result<Ws, String> {
+    let mut list = hub.cf.lock().unwrap().clone();
+    list.shuffle(&mut rand::thread_rng());
+    if let Some(l) = hub.cf_last.lock().unwrap().clone().filter(|l| list.contains(l)) {
+        list.retain(|d| *d != l);
+        list.insert(0, l);
+    }
+    list.truncate(5);
+    if list.is_empty() {
+        return Err("нет доменов Cloudflare".into());
+    }
+    // Последняя попытка — без TLS: иногда режут именно его.
+    let plain = list[0].clone();
+    let mut tries: FuturesUnordered<_> = list
+        .into_iter()
+        .map(|d| (d, true))
+        .chain([(plain, false)])
+        .enumerate()
+        .map(|(i, (d, secure))| async move {
+            tokio::time::sleep(Duration::from_secs(i as u64)).await;
+            let host = format!("kws{dc}.{d}");
+            let ip = *resolve(&host).await.first().ok_or("домен Cloudflare не найден")?;
+            let port = if secure { 443 } else { 80 };
+            ws_connect_to(SocketAddr::new(ip, port), &host, "/apiws", secure).await.map(|ws| (ws, d))
+        })
+        .collect();
+    let mut last = String::new();
+    while let Some(r) = tries.next().await {
+        match r {
+            Ok((ws, d)) => {
+                *hub.cf_last.lock().unwrap() = Some(d);
+                return Ok(ws);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(format!("Cloudflare: {last}"))
+}
+
+/// Какой путь ответил первым: основной или запасной. Запасной стартует после задержки
+/// либо сразу, как только основной отказал.
+async fn race<T>(
+    main: impl Future<Output = Result<T, String>>,
+    spare: impl Future<Output = Result<T, String>>,
+    delay: Duration,
+) -> Result<(T, bool), (String, String)> {
+    tokio::pin!(main, spare);
+    let early = tokio::select! {
+        r = &mut main => Some(r),
+        _ = tokio::time::sleep(delay) => None,
+    };
+    match early {
+        Some(Ok(x)) => Ok((x, false)),
+        Some(Err(a)) => spare.await.map(|x| (x, true)).map_err(|b| (a, b)),
+        None => tokio::select! {
+            r = &mut main => match r {
+                Ok(x) => Ok((x, false)),
+                Err(a) => spare.await.map(|x| (x, true)).map_err(|b| (a, b)),
+            },
+            r = &mut spare => match r {
+                Ok(x) => Ok((x, true)),
+                Err(b) => main.await.map(|x| (x, false)).map_err(|a| (a, b)),
+            },
+        },
+    }
+}
+
+async fn connect_upstream(hub: &Hub, dc: u16, media: bool, test: bool) -> Result<Upstream, String> {
+    let key = (dc, media);
+    let skip_direct = hub.direct_off.lock().unwrap().get(&key).is_some_and(|t| Instant::now() < *t);
+    // У тестовых серверов нет доменов на Cloudflare.
+    let cf = hub.route != Route::Direct && !test;
+    let found = match (hub.route, cf) {
+        (Route::Cloudflare, true) => cloudflare(hub, dc).await.map(|w| (w, true)),
+        (Route::Auto, true) if skip_direct => cloudflare(hub, dc).await.map(|w| (w, true)),
+        (Route::Auto, true) => race(direct(hub, dc, media, test), cloudflare(hub, dc), CF_DELAY).await.map_err(|(a, b)| format!("{a}; {b}")),
+        _ => direct(hub, dc, media, test).await.map(|w| (w, false)),
+    };
+    let error = match found {
+        Ok(((r, w), via_cf)) => {
+            if via_cf && hub.route == Route::Auto && !skip_direct {
+                hub.direct_off.lock().unwrap().insert(key, Instant::now() + DIRECT_COOLDOWN);
+            }
+            if hub.stats.via_cf.swap(via_cf, Ordering::Relaxed) != via_cf || hub.stats.total.load(Ordering::Relaxed) <= 1 {
+                (hub.log)(format!("[tg] DC{dc}: соединение {}", if via_cf { "через Cloudflare" } else { "напрямую" }));
+            }
+            return Ok(Upstream::Ws(r, w));
+        }
+        Err(e) => e,
+    };
+    hub.direct_off.lock().unwrap().remove(&key);
+    let wdc = if dc == 203 { 2 } else { dc };
+    if hub.route != Route::Cloudflare && !test {
+        if let Some((_, ip)) = DC_IPS.iter().find(|(n, _)| *n == wdc) {
+            let addr: SocketAddr = format!("{ip}:443").parse().unwrap();
+            if let Ok(Ok(s)) = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+                let _ = s.set_nodelay(true);
+                hub.stats.via_cf.store(false, Ordering::Relaxed);
+                (hub.log)(format!("[tg] DC{dc}: WebSocket недоступен ({error}), прямое соединение"));
+                return Ok(Upstream::Tcp(s));
+            }
+        }
+    }
+    Err(format!("DC{dc}: нет пути — {error}"))
+}
+
+/// Проверка маршрутов для интерфейса: (напрямую, через Cloudflare).
+pub async fn test_routes(cf_domain: &str) -> (bool, bool) {
+    let hub = Hub::new(Route::Auto, cf_domain, Arc::default(), Arc::new(|_| {}));
+    let d = async {
+        let (a, b) = tokio::join!(direct(&hub, 2, false, false), direct(&hub, 4, false, false));
+        a.is_ok() || b.is_ok()
+    };
+    tokio::join!(d, async { cloudflare(&hub, 2).await.is_ok() })
+}
+
+// ---------------- домены Cloudflare ----------------
+
+/// Домены автора tg-ws-proxy, записанные так же, как в его репозитории.
+const CF_ENCODED: &[&str] = &[
+    "virkgj.com", "vmmzovy.com", "mkuosckvso.com", "zaewayzmplad.com", "twdmbzcm.com", "awzwsldi.com",
+    "clngqrflngqin.com", "tjacxbqtj.com", "bxaxtxmrw.com", "dmohrsgmohcrwb.com", "vwbmtmoi.com", "khgrre.com",
+    "ulihssf.com", "tmhqsdqmfpmk.com", "xwuwoqbm.com", "orgcnunpj.com", "zhkuldz.com", "zypoljnslxa.com",
+    "efabnxaowuzs.com", "zaftuzsftqdq.com",
+];
+const CF_LIST_HOST: &str = "raw.githubusercontent.com";
+const CF_LIST_PATH: &str = "/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt";
+const CF_REFRESH: Duration = Duration::from_secs(6 * 3600);
+
+/// Сдвиг букв на их количество в имени; зона .com означает .co.uk.
+fn cf_decode(s: &str) -> Option<String> {
+    let p = s.trim().to_ascii_lowercase();
+    let p = p.strip_suffix(".com")?;
+    let n = p.bytes().filter(u8::is_ascii_alphabetic).count() as i32;
+    let d: String = p
+        .bytes()
+        .map(|c| if c.is_ascii_lowercase() { (b'a' + (c as i32 - 'a' as i32 - n).rem_euclid(26) as u8) as char } else { c as char })
+        .collect();
+    crate::lists::normalize(&format!("{d}.co.uk"))
+}
+
+/// Домены запасного маршрута: свой, если задан, иначе встроенный список.
+pub fn cf_domains(own: &str) -> Vec<String> {
+    match crate::lists::normalize(own) {
+        Some(d) => vec![d],
+        None => CF_ENCODED.iter().filter_map(|s| cf_decode(s)).collect(),
+    }
+}
+
+impl Hub {
+    fn new(route: Route, cf_domain: &str, stats: Arc<Stats>, log: Log) -> Hub {
+        Hub {
+            route,
+            cache: Mutex::default(),
+            direct_off: Mutex::default(),
+            cf: Mutex::new(cf_domains(cf_domain)),
+            cf_last: Mutex::new(None),
+            stats,
+            log,
+        }
+    }
+
+    /// Домены время от времени меняются: берём свежий список автора. Не вышло — остаются прежние.
+    async fn refresh_cf(&self) {
+        let Some(text) = crate::probe::https_text(CF_LIST_HOST, CF_LIST_PATH).await else { return };
+        let fresh: Vec<String> = text.lines().filter(|l| !l.starts_with('#')).filter_map(cf_decode).collect();
+        if fresh.len() >= 3 {
+            *self.cf.lock().unwrap() = fresh;
+        }
+    }
+}
+
+/// Считает соединение открытым, пока жив.
+struct Active(Arc<Stats>);
+impl Active {
+    fn new(s: &Arc<Stats>) -> Self {
+        s.active.fetch_add(1, Ordering::Relaxed);
+        s.total.fetch_add(1, Ordering::Relaxed);
+        Active(s.clone())
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn handle_client(mut client: TcpStream, secret: [u8; 16], hub: Arc<Hub>) {
+    let log = &hub.log;
     let _ = client.set_nodelay(true);
     let mut init = [0u8; HANDSHAKE_LEN];
     if !matches!(timeout(Duration::from_secs(10), client.read_exact(&mut init)).await, Ok(Ok(_))) {
@@ -446,14 +689,15 @@ async fn handle_client(mut client: TcpStream, secret: [u8; 16], cache: RouteCach
     let relay = relay_init(h.proto, if media { -(dc as i16) } else { dc as i16 });
     let Ciphers { mut clt_dec, mut clt_enc, mut tg_enc, mut tg_dec } = ciphers(&h, &secret, &relay);
 
-    let (up, how) = match connect_upstream(dc, media, test, &cache, &log).await {
+    let _active = Active::new(&hub.stats);
+    let up = match connect_upstream(&hub, dc, media, test).await {
         Ok(x) => x,
         Err(e) => {
             log(format!("[tg] {e}"));
             return;
         }
     };
-    let _ = how;
+    let stats = hub.stats.clone();
     let (mut crd, mut cwr) = client.into_split();
     match up {
         Upstream::Ws(mut wrd, wwr) => {
@@ -494,6 +738,7 @@ async fn handle_client(mut client: TcpStream, secret: [u8; 16], cache: RouteCach
                             if d.is_empty() {
                                 continue;
                             }
+                            stats.down.fetch_add(d.len() as u64, Ordering::Relaxed);
                             tg_dec.apply_keystream(&mut d);
                             clt_enc.apply_keystream(&mut d);
                             if cwr.write_all(&d).await.is_err() {
@@ -534,6 +779,7 @@ async fn handle_client(mut client: TcpStream, secret: [u8; 16], cache: RouteCach
                     if n == 0 {
                         return;
                     }
+                    stats.down.fetch_add(n as u64, Ordering::Relaxed);
                     let d = &mut buf[..n];
                     tg_dec.apply_keystream(d);
                     clt_enc.apply_keystream(d);
@@ -551,29 +797,42 @@ async fn handle_client(mut client: TcpStream, secret: [u8; 16], cache: RouteCach
 pub struct TgProxy {
     task: tokio::task::JoinHandle<()>,
     pub port: u16,
+    pub stats: Arc<Stats>,
 }
 
 impl TgProxy {
-    pub async fn start(port: u16, secret: [u8; 16], log: Log) -> Result<TgProxy, String> {
+    pub async fn start(port: u16, secret: [u8; 16], route: Route, cf_domain: &str, log: Log) -> Result<TgProxy, String> {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .await
             .map_err(|e| format!("порт {port} занят или недоступен: {e}. Закройте другую программу-прокси для Telegram (например tg-ws-proxy)."))?;
         log(format!("[tg] прокси для Telegram запущен на 127.0.0.1:{port}"));
-        let cache: RouteCache = Arc::default();
+        let stats: Arc<Stats> = Arc::default();
+        let hub = Arc::new(Hub::new(route, cf_domain, stats.clone(), log));
+        let refresh = route != Route::Direct && crate::lists::normalize(cf_domain).is_none();
         let task = tokio::spawn(async move {
             let mut clients = tokio::task::JoinSet::new();
+            let h = hub.clone();
+            let updater = async move {
+                while refresh {
+                    h.refresh_cf().await;
+                    tokio::time::sleep(CF_REFRESH).await;
+                }
+                std::future::pending::<()>().await
+            };
+            tokio::pin!(updater);
             loop {
                 tokio::select! {
                     acc = listener.accept() => {
                         if let Ok((s, _)) = acc {
-                            clients.spawn(handle_client(s, secret, cache.clone(), log.clone()));
+                            clients.spawn(handle_client(s, secret, hub.clone()));
                         }
                     }
                     Some(_) = clients.join_next(), if !clients.is_empty() => {}
+                    _ = &mut updater => {}
                 }
             }
         });
-        Ok(TgProxy { task, port })
+        Ok(TgProxy { task, port, stats })
     }
 
     pub fn stop(&self) {
@@ -686,6 +945,62 @@ mod tests {
         assert!(matches!(r.next().await.unwrap(), WsEvent::Data(d) if d == b"small"));
         assert!(matches!(r.next().await.unwrap(), WsEvent::Data(d) if d == big));
         assert!(matches!(r.next().await.unwrap(), WsEvent::Ping(p) if p == b"p"));
+    }
+
+    #[test]
+    fn cloudflare_domains() {
+        let d = cf_domains("");
+        assert_eq!(d.len(), CF_ENCODED.len());
+        assert_eq!(d[0], "pclead.co.uk");
+        assert_eq!(cf_domains("https://My.Example.com/"), vec!["my.example.com"]);
+        assert_eq!(cf_decode("плохо.com"), None);
+        assert_eq!(cf_decode("abc.org"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spare_route_is_used_only_when_needed() {
+        let after = |ms: u64, r: Result<&'static str, &'static str>| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            r.map_err(String::from)
+        };
+        let d = Duration::from_millis(2500);
+        assert_eq!(race(after(500, Ok("a")), after(10, Ok("b")), d).await, Ok(("a", false)));
+        // Прямой путь молчит — не ждём его таймаута.
+        let t = tokio::time::Instant::now();
+        assert_eq!(race(after(20_000, Err("x")), after(300, Ok("b")), d).await, Ok(("b", true)));
+        assert!(t.elapsed() < Duration::from_secs(3));
+        // Прямой отказал сразу — запасной стартует без паузы.
+        let t = tokio::time::Instant::now();
+        assert_eq!(race(after(50, Err("x")), after(300, Ok("b")), d).await, Ok(("b", true)));
+        assert!(t.elapsed() < Duration::from_millis(400));
+        assert_eq!(race(after(4000, Ok("a")), after(10, Err("y")), d).await, Ok(("a", false)));
+        assert_eq!(race(after(1, Err("x")), after(1, Err("y")), d).await, Err(("x".into(), "y".into())));
+    }
+
+    /// Весь путь: «Telegram Desktop» → прокси → WebSocket-сервер → обратно.
+    #[tokio::test]
+    async fn client_to_websocket_and_back() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(s.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8_lossy(&req).starts_with("GET /apiws HTTP/1.1\r\nHost: kws2.test"));
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").await.unwrap();
+            let (r, w) = s.into_split();
+            let mut r = WsReader::new(r, Vec::new());
+            let Ok(WsEvent::Data(init)) = r.next().await else { panic!() };
+            let mut w = WsWriter::new(w);
+            w.send_binary(&init).await.unwrap();
+            init.len()
+        });
+        let (mut r, mut w) = ws_connect_to(addr, "kws2.test", "/apiws", false).await.unwrap_or_else(|e| panic!("{e}"));
+        w.send_binary(&relay_init(TAG_PADDED, 2)).await.unwrap();
+        assert!(matches!(r.next().await.unwrap(), WsEvent::Data(d) if d.len() == 64));
+        assert_eq!(srv.await.unwrap(), 64);
     }
 
     #[test]

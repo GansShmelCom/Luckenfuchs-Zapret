@@ -78,15 +78,18 @@ pub const TELEGRAM: &[&str] = &[
 ];
 
 pub const OTHER: &[&str] = &[
-    "rutracker.org", "rutracker.cc", "x.com", "twimg.com", "instagram.com", "cdninstagram.com",
-    "facebook.com", "fbcdn.net",
+    "rutracker.org", "rutracker.cc", "x.com", "twitter.com", "t.co", "twimg.com", "instagram.com",
+    "cdninstagram.com", "threads.com", "threads.net", "facebook.com", "fb.com", "fbcdn.net",
+    "whatsapp.com", "whatsapp.net", "signal.org", "linkedin.com", "licdn.com", "wikipedia.org",
+    "wikimedia.org",
 ];
 
-/// Список доменов группы. Домены пользователя добавляются в группу «Сайты».
-pub fn compose(group: Group, custom: &[String]) -> String {
+/// Список доменов группы. `extra` — дополнительные домены: пользователя для группы
+/// «Сайты», запасного маршрута Cloudflare для группы «Telegram».
+pub fn compose(group: Group, extra: &[String]) -> String {
     let mut out: Vec<String> = group.domains().iter().map(|d| d.to_string()).collect();
-    if group == Group::Other {
-        for raw in custom {
+    if matches!(group, Group::Other | Group::Telegram) {
+        for raw in extra {
             if let Some(d) = normalize(raw) {
                 if !out.contains(&d) {
                     out.push(d);

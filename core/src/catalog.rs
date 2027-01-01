@@ -3,7 +3,23 @@
 //! Каталог хранится в JSON: встроенная копия лежит в бинарнике, позже её можно
 //! подменять файлом с сервера без перевыпуска клиента.
 
+use crate::lists::Group;
 use serde::{Deserialize, Serialize};
+
+/// Поддельные пакеты из файлов: имя в стратегии → файл в папке движка.
+/// В командную строку попадают только те, на которые ссылается стратегия.
+pub const FILE_BLOBS: &[(&str, &str)] = &[
+    ("fs_google", "files/flowseal/tls_google.bin"),
+    ("fs_google2", "files/flowseal/tls_google2.bin"),
+    ("fs_google3", "files/flowseal/tls_google3.bin"),
+    ("fs_4pda", "files/flowseal/tls_4pda.bin"),
+    ("fs_sferum", "files/flowseal/tls_sferum.bin"),
+    ("fs_sochi", "files/flowseal/tls_sochi.bin"),
+    ("fs_stun", "files/flowseal/stun.bin"),
+    ("fs_stun2", "files/flowseal/stun2.bin"),
+];
+/// Заготовки, которые есть в движке или создаются при запуске (см. args.rs).
+const BUILTIN_BLOBS: &[&str] = &["fake_default_tls", "fake_default_http", "tls_google"];
 
 pub const EMBEDDED_CATALOG: &str = include_str!("../strategies.json");
 
@@ -25,7 +41,18 @@ pub struct Catalog {
     pub version: u32,
     #[serde(default)]
     pub updated: String,
+    /// Проверенные сообществом стратегии: пробуются сразу после разведки.
+    #[serde(default)]
+    pub proven: Vec<Proven>,
     pub strategies: Vec<Strategy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Proven {
+    /// Для каких сервисов стратегия предназначена.
+    pub groups: Vec<Group>,
+    #[serde(flatten)]
+    pub strategy: Strategy,
 }
 
 impl Catalog {
@@ -40,7 +67,7 @@ impl Catalog {
     }
 
     pub fn get(&self, id: &str) -> Option<&Strategy> {
-        self.strategies.iter().find(|s| s.id == id)
+        self.strategies.iter().chain(self.proven.iter().map(|p| &p.strategy)).find(|s| s.id == id)
     }
 
     /// Защита от мусора в каталоге, который может прийти с сервера:
@@ -51,7 +78,7 @@ impl Catalog {
             return Err("каталог стратегий пуст".into());
         }
         let mut seen = std::collections::HashSet::new();
-        for s in &self.strategies {
+        for s in self.strategies.iter().chain(self.proven.iter().map(|p| &p.strategy)) {
             s.validate()?;
             if !seen.insert(s.id.clone()) {
                 return Err(format!("повтор id стратегии: {}", s.id));
@@ -69,6 +96,11 @@ impl Strategy {
     /// Ключ для поиска одинаковых стратегий с разными id.
     pub fn key(&self) -> String {
         format!("{}|{}", self.pre.join(" "), self.desync.join(" "))
+    }
+
+    /// Имена заготовок, на которые ссылается стратегия.
+    pub fn blobs(&self) -> impl Iterator<Item = &str> {
+        self.pre.iter().chain(&self.desync).flat_map(|a| a.split(':')).filter_map(|p| p.strip_prefix("blob=").or_else(|| p.strip_prefix("seqovl_pattern=")))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -92,6 +124,10 @@ impl Strategy {
                 return Err(format!("стратегия {}: недопустимые символы в {:?}", s.id, a));
             }
         }
+        // С неизвестной заготовкой winws2 не запустится: лучше узнать об этом сразу.
+        if let Some(b) = s.blobs().find(|b| !b.starts_with("0x") && !BUILTIN_BLOBS.contains(b) && !FILE_BLOBS.iter().any(|(n, _)| n == b)) {
+            return Err(format!("стратегия {}: неизвестная заготовка {b:?}", s.id));
+        }
         Ok(())
     }
 }
@@ -105,6 +141,9 @@ mod tests {
         let c = Catalog::embedded();
         assert!(c.strategies.len() >= 20);
         assert!(c.get("split-1-midsld").is_some());
+        for g in Group::ALL {
+            assert!(c.proven.iter().filter(|p| p.groups.contains(&g)).count() >= 10, "мало проверенных стратегий для {g:?}");
+        }
     }
 
     #[test]
@@ -113,5 +152,7 @@ mod tests {
         assert!(Catalog::parse(bad).is_err());
         let bad2 = r#"{"version":1,"strategies":[{"id":"x","name":"x","desync":["luaexec:code=os.execute()"]}]}"#;
         assert!(Catalog::parse(bad2).is_err());
+        let bad3 = r#"{"version":1,"strategies":[{"id":"x","name":"x","desync":["fake:blob=nope"]}]}"#;
+        assert!(Catalog::parse(bad3).is_err());
     }
 }
