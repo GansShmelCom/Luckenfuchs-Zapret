@@ -1,6 +1,6 @@
 [package]
 name = "zcore"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "ShmelPK Zapret: каталог стратегий, сборка аргументов winws2, проверка доступности и автоподбор"
 license = "MIT"
