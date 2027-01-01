@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use zcore::autodetect::Report;
 use zcore::catalog::Strategy;
 use zcore::lists::Group;
+use zcore::probe::DnsProvider;
+use zcore::tgproxy::Route;
 
 /// Рабочая папка в C:\ProgramData: путь без пробелов и кириллицы.
 /// cygwin-сборка winws2 и драйвер WinDivert надёжнее работают с ASCII-путями,
@@ -36,6 +38,17 @@ fn default_true() -> bool {
     true
 }
 
+/// Помощь зависающим видео YouTube (режим YouTube WS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoMode {
+    /// Включать, если подобранная стратегия не открыла видеосервер.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -55,6 +68,10 @@ pub struct Settings {
     /// Секрет прокси (hex, 16 байт). Создаётся один раз, чтобы ссылка не менялась.
     pub tg_secret: String,
     pub tg_port: u16,
+    pub tg_route: Route,
+    /// Свой домен на Cloudflare для запасного маршрута Telegram (пусто — встроенные).
+    pub tg_cf_domain: String,
+    pub video_mode: VideoMode,
     /// Дополнительные домены пользователя (группа «Сайты»).
     pub custom_domains: Vec<String>,
     /// Прежние настройки DNS сетевых адаптеров (JSON от PowerShell).
@@ -74,6 +91,9 @@ impl Default for Settings {
             telegram_proxy: false,
             tg_secret: String::new(),
             tg_port: zcore::tgproxy::DEFAULT_PORT,
+            tg_route: Route::Auto,
+            tg_cf_domain: String::new(),
+            video_mode: VideoMode::Auto,
             custom_domains: vec![],
             dns_backup: None,
         }
@@ -101,7 +121,13 @@ impl Settings {
     pub fn write_lists(&self) -> Result<(), String> {
         fs::create_dir_all(lists_dir()).map_err(|e| e.to_string())?;
         for g in Group::ALL {
-            fs::write(lists_dir().join(g.list_file()), zcore::lists::compose(g, &self.custom_domains)).map_err(|e| e.to_string())?;
+            let extra = match g {
+                // Сети Cloudflare тоже замедляют: запасному маршруту Telegram нужен обход.
+                Group::Telegram if self.tg_route != Route::Direct => zcore::tgproxy::cf_domains(&self.tg_cf_domain),
+                Group::Other => self.custom_domains.clone(),
+                _ => vec![],
+            };
+            fs::write(lists_dir().join(g.list_file()), zcore::lists::compose(g, &extra)).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -135,7 +161,7 @@ pub fn save_report(r: &Report) -> Result<(), String> {
 }
 
 /// Копирует файлы движка из ресурсов установщика в ProgramData.
-/// Файл копируется, если его нет или отличается размер (обновление программы).
+/// Файл копируется, если его нет или он отличается (обновление программы).
 pub fn install_engine(resources: &Path) -> Result<(), String> {
     let src = resources.join("zapret");
     if !src.join("winws2.exe").exists() {
@@ -153,7 +179,8 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
         if from.is_dir() {
             copy_tree(&from, &to)?;
         } else {
-            let same = matches!((fs::metadata(&from), fs::metadata(&to)), (Ok(a), Ok(b)) if a.len() == b.len());
+            // По содержимому: у новой версии скрипта размер может совпасть со старым.
+            let same = matches!((fs::read(&from), fs::read(&to)), (Ok(a), Ok(b)) if a == b);
             if !same {
                 // Если файл занят (winws2 от прошлой сессии ещё работает) — оставляем старый.
                 if let Err(e) = fs::copy(&from, &to) {
@@ -244,6 +271,26 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
     }
 }
 
+// ---------------- метки времени TCP ----------------
+
+/// Разрешить Windows метки времени TCP. Часть стратегий (fooling «timestamp») портит метку
+/// в поддельном пакете; без этой настройки меток нет и такие стратегии не действуют.
+pub fn enable_tcp_timestamps() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("netsh")
+            .args(["interface", "tcp", "set", "global", "timestamps=enabled"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("netsh: {}", out.status));
+        }
+    }
+    Ok(())
+}
+
 // ---------------- защищённый DNS ----------------
 
 #[cfg(windows)]
@@ -271,8 +318,9 @@ fn powershell(script: &str) -> Result<String, String> {
     Ok(stdout)
 }
 
-/// Скрипт: запомнить DNS физических адаптеров, поставить Cloudflare и
+/// Скрипт: запомнить DNS физических адаптеров, поставить выбранный сервер и
 /// разрешить Windows 11 шифровать запросы (DoH). Адаптеры VPN не трогаем.
+/// __V4__, __V6__ и __HOST__ подставляются из zcore::probe::DNS_PROVIDERS.
 #[cfg(windows)]
 const DNS_ENABLE_PS: &str = r#"
 $ErrorActionPreference = 'Stop'
@@ -287,17 +335,17 @@ foreach ($a in $adapters) {
   $state += [pscustomobject]@{ index = $a.ifIndex; v4 = "$v4"; v6 = "$v6" }
 }
 $doh = $true
-foreach ($ip in '1.1.1.1','1.0.0.1','2606:4700:4700::1111','2606:4700:4700::1001') {
-  & netsh dns add encryption server=$ip dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes udpfallback=no 2>&1 | Out-Null
-  & netsh dns set encryption server=$ip dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes udpfallback=no 2>&1 | Out-Null
+foreach ($ip in __V4__,__V6__) {
+  & netsh dns add encryption server=$ip dohtemplate=https://__HOST__/dns-query autoupgrade=yes udpfallback=no 2>&1 | Out-Null
+  & netsh dns set encryption server=$ip dohtemplate=https://__HOST__/dns-query autoupgrade=yes udpfallback=no 2>&1 | Out-Null
   if ($LASTEXITCODE -ne 0) { $doh = $false }
 }
 foreach ($a in $adapters) {
-  try { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses ('1.1.1.1','1.0.0.1','2606:4700:4700::1111','2606:4700:4700::1001') }
-  catch { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses ('1.1.1.1','1.0.0.1') }
+  try { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses (__V4__,__V6__) }
+  catch { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses (__V4__) }
 }
 Clear-DnsClientCache
-[pscustomobject]@{ adapters = $state; doh = $doh } | ConvertTo-Json -Compress -Depth 4
+[pscustomobject]@{ adapters = $state; doh = $doh; provider = '__ID__' } | ConvertTo-Json -Compress -Depth 4
 "#;
 
 #[cfg(windows)]
@@ -318,16 +366,31 @@ Clear-DnsClientCache
 "#;
 
 /// Включить защищённый DNS. Возвращает (резервная копия прежних настроек, шифрование включено).
-pub fn dns_enable() -> Result<(String, bool), String> {
+pub fn dns_enable(p: DnsProvider) -> Result<(String, bool), String> {
     #[cfg(windows)]
     {
-        let out = powershell(DNS_ENABLE_PS)?;
+        let list = |a: &[&str]| a.iter().map(|x| format!("'{x}'")).collect::<Vec<_>>().join(",");
+        let script = DNS_ENABLE_PS
+            .replace("__V4__", &list(&p.v4))
+            .replace("__V6__", &list(&p.v6))
+            .replace("__HOST__", p.host)
+            .replace("__ID__", p.id);
+        let out = powershell(&script)?;
         let json = out.lines().last().unwrap_or("").to_string();
         let v: serde_json::Value = serde_json::from_str(&json).map_err(|_| format!("неожиданный ответ PowerShell: {out}"))?;
         Ok((json, v.get("doh").and_then(|d| d.as_bool()).unwrap_or(false)))
     }
     #[cfg(not(windows))]
-    Err("доступно только в Windows".into())
+    {
+        let _ = p;
+        Err("доступно только в Windows".into())
+    }
+}
+
+/// Название сервера из резервной копии. В копиях версии 0.2 его нет: там был только Cloudflare.
+pub fn dns_provider_title(backup: &str) -> &'static str {
+    let id = serde_json::from_str::<serde_json::Value>(backup).ok().and_then(|v| v["provider"].as_str().map(String::from));
+    zcore::probe::DNS_PROVIDERS.iter().find(|p| Some(p.id) == id.as_deref()).unwrap_or(&zcore::probe::DNS_PROVIDERS[0]).title
 }
 
 /// Вернуть DNS адаптеров, как было до включения.
